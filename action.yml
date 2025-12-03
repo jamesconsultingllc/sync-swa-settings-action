@@ -1,5 +1,5 @@
 name: 'Sync Azure SWA Environment Settings'
-description: 'Sync app settings between Azure Static Web App environments. Supports one-way and two-way sync with optional overwrite.'
+description: 'Sync app settings between Azure Static Web App environments. One-way or two-way sync.'
 author: 'James Consulting LLC'
 branding:
   icon: 'refresh-cw'
