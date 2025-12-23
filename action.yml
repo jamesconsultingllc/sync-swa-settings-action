@@ -167,6 +167,7 @@ runs:
         echo ""
         echo "=== Syncing $source_env → $target_env ==="
         source_to_target=0
+        dev_skipped=0
         
         if [[ "$source_settings" != "{}" ]] && [[ -n "$source_settings" ]] && [[ "$source_settings" != "null" ]]; then
           while IFS= read -r encoded; do
@@ -178,6 +179,13 @@ runs:
             value=$(echo "$decoded" | jq -r '.value')
 
             if [[ -z "$value" ]] || [[ "$value" == "null" ]]; then
+              continue
+            fi
+
+            # Skip DEVELOPMENT_ prefixed settings when target is production
+            if [[ "$target_env" == "production" ]] && [[ "$key" == DEVELOPMENT_* ]]; then
+              echo "  SKIP (dev-only): $key"
+              ((dev_skipped++)) || true
               continue
             fi
 
@@ -195,9 +203,13 @@ runs:
           done < <(echo "$source_settings" | jq -r 'to_entries[] | @base64')
         fi
         echo "Synced $source_to_target settings to $target_env"
+        if [[ $dev_skipped -gt 0 ]]; then
+          echo "Skipped $dev_skipped DEVELOPMENT_ prefixed settings (not synced to production)"
+        fi
 
         # Sync target → source (if two-way)
         target_to_source=0
+        dev_skipped_reverse=0
         if [[ "$direction" == "two-way" ]]; then
           echo ""
           echo "=== Syncing $target_env → $source_env ==="
@@ -215,6 +227,13 @@ runs:
                 continue
               fi
 
+              # Skip DEVELOPMENT_ prefixed settings when source is production
+              if [[ "$source_env" == "production" ]] && [[ "$key" == DEVELOPMENT_* ]]; then
+                echo "  SKIP (dev-only): $key"
+                ((dev_skipped_reverse++)) || true
+                continue
+              fi
+
               source_value=$(echo "$source_settings" | jq -r --arg key "$key" '.[$key] // empty')
 
               if [[ -z "$source_value" ]]; then
@@ -229,6 +248,9 @@ runs:
             done < <(echo "$target_settings" | jq -r 'to_entries[] | @base64')
           fi
           echo "Synced $target_to_source settings to $source_env"
+          if [[ $dev_skipped_reverse -gt 0 ]]; then
+            echo "Skipped $dev_skipped_reverse DEVELOPMENT_ prefixed settings (not synced to production)"
+          fi
         fi
 
         # Set outputs
