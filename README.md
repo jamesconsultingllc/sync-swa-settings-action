@@ -12,7 +12,8 @@ A GitHub Action to synchronize app settings between Azure Static Web App environ
 - ➕ **Add Only Mode** - Only add missing settings, never overwrite (default)
 - 📝 **Overwrite Mode** - Update existing settings with different values
 - 🎯 **Smart Detection** - Automatically finds environments by pattern matching
-- 📊 **Detailed Logging** - Shows exactly which settings are added or updated
+- � **Dev-Only Settings** - Settings prefixed with `DEVELOPMENT_` are never synced to production
+- �📊 **Detailed Logging** - Shows exactly which settings are added or updated
 
 ## Prerequisites
 
@@ -238,6 +239,21 @@ When `overwrite: 'true'`:
 - Settings are only **added** or **updated**, never **deleted**
 - Deleting settings from source does NOT remove them from target
 - This is intentional for safety - manual cleanup is required for obsolete settings
+- **DEVELOPMENT_ prefixed settings are never synced to production** (see below)
+
+### Development-Only Settings
+
+Settings prefixed with `DEVELOPMENT_` are treated as development-only and will **never be synced to the production slot**. This allows you to maintain development-specific configurations (like debug flags, test endpoints, or feature toggles) that should not exist in production.
+
+| Source | Target | Setting | Action |
+|--------|--------|---------|--------|
+| development | preview | `DEVELOPMENT_DEBUG=true` | ✅ Synced |
+| preview | development | `DEVELOPMENT_DEBUG=true` | ✅ Synced |
+| development | production | `DEVELOPMENT_DEBUG=true` | ⏭️ SKIP |
+| preview | production | `DEVELOPMENT_DEBUG=true` | ⏭️ SKIP |
+| staging | production | `DEVELOPMENT_DEBUG=true` | ⏭️ SKIP |
+
+This behavior is automatic and cannot be disabled. Use the `DEVELOPMENT_` prefix for any settings that should only exist in non-production environments.
 
 ## Environment Detection
 
