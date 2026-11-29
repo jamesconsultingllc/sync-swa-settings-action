@@ -193,6 +193,11 @@ runs:
               echo "  SKIP (dev-only): $key" >&2
               continue
             fi
+            # Key Vault references resolve only in the production environment.
+            if [[ "$to_env" != "production" ]] && [[ "$value" == @Microsoft.KeyVault\(* ]]; then
+              echo "  SKIP (Key Vault reference, production only): $key" >&2
+              continue
+            fi
 
             has_key=$(jq --arg k "$key" 'has($k)' <<<"$to_settings")
             existing=$(jq -r --arg k "$key" '.[$k] // empty' <<<"$to_settings")

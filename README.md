@@ -273,6 +273,10 @@ storage connection string:
 
 All changed settings for an environment are written in a single Azure CLI call.
 
+Key Vault references (`@Microsoft.KeyVault(...)`) are never copied into non-production
+environments, because Static Web Apps resolves them only in production. Set plain values for
+previews instead, for example from a separate Key Vault in your workflow.
+
 ## Environment Detection
 
 The action automatically finds environments by pattern matching:
