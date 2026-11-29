@@ -45,10 +45,11 @@ A GitHub Action to synchronize app settings between Azure Static Web App environ
 |-------|-------------|----------|---------|
 | `swa-name` | Azure Static Web App name | Yes | - |
 | `resource-group` | Azure resource group containing the SWA | Yes | - |
-| `source-environment` | Source environment (slot name or "production") | Yes | - |
-| `target-environment` | Target environment (slot name or "production") | Yes | - |
+| `source-environment` | Source environment (slot name, or "production" / empty) | Yes | - |
+| `target-environment` | Target environment (slot name, or "production" / empty) | Yes | - |
 | `direction` | Sync direction: "one-way" or "two-way" | No | `one-way` |
 | `overwrite` | Overwrite existing settings with different values | No | `false` |
+| `exclude-keys` | Comma- or newline-separated names or glob patterns (e.g. `GALLERY_*`) never synced in either direction | No | - |
 
 ## Outputs
 
@@ -255,19 +256,39 @@ Settings prefixed with `DEVELOPMENT_` are treated as development-only and will *
 
 This behavior is automatic and cannot be disabled. Use the `DEVELOPMENT_` prefix for any settings that should only exist in non-production environments.
 
+## Excluding Settings
+
+Use `exclude-keys` for settings that must differ per environment, such as a preview's own
+storage connection string:
+
+```yaml
+- uses: jamesconsultingllc/sync-swa-settings-action@v1
+  with:
+    swa-name: my-app
+    resource-group: my-rg
+    source-environment: production
+    target-environment: ${{ steps.resolve-env.outputs.target-environment }}
+    exclude-keys: GALLERY_STORAGE_CONNECTION_STRING, TEST_*
+```
+
+All changed settings for an environment are written in a single Azure CLI call.
+
 ## Environment Detection
 
 The action automatically finds environments by pattern matching:
 
-1. For `production` → Uses the production slot directly
-2. For named environments → Searches for slots starting with the first 10 characters of the sanitized name
-
-This handles Azure SWA's truncation of long environment names (max 20 chars).
+1. For `production` (or empty) → Uses the production slot directly
+2. For named environments → Uses the environment with that exact name, then its sanitized form
+   (letters and numbers, lowercase)
+3. Otherwise → Uses a slot whose name starts with the sanitized name, **only if exactly one does**.
+   If several match, the step fails instead of guessing, so settings are never written to the wrong preview.
 
 ## Error Handling
 
-- **Missing environment**: Logs a warning and lists available environments
-- **Permission errors**: Fails with Azure CLI error message
+- **Missing target environment**: Logs a warning and lists available environments
+- **Missing source environment**: Fails and lists available environments
+- **Ambiguous environment name**: Fails and lists the matching environments
+- **Permission or Azure CLI errors**: Fail the step (never reported as "0 settings synced")
 - **Empty settings**: Handles gracefully, reports 0 settings synced
 
 ## Requirements
