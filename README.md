@@ -284,8 +284,11 @@ The action automatically finds environments by pattern matching:
 1. For `production` (or empty) → Uses the production slot directly
 2. For named environments → Uses the environment with that exact name, then its sanitized form
    (letters and numbers, lowercase)
-3. Otherwise → Uses a slot whose name starts with the sanitized name, **only if exactly one does**.
-   If several match, the step fails instead of guessing, so settings are never written to the wrong preview.
+3. Otherwise → Uses a slot whose name starts with the sanitized name, or a slot of 16+ characters that the
+   sanitized name starts with (Static Web Apps truncates long preview names, so `feature/long-preview-branch`
+   finds `featurelongprevi`), **only if exactly one slot qualifies**. If several do, the step fails instead of
+   guessing, so settings are never written to the wrong preview. Short slots such as `main` never match
+   longer names such as `maintenance`.
 
 ## Error Handling
 
@@ -297,7 +300,7 @@ The action automatically finds environments by pattern matching:
 
 ## Requirements
 
-- GitHub Actions runner with `bash`, `jq`, and Azure CLI installed (included in ubuntu-latest)
+- GitHub Actions runner with `bash` 3.2 or later (including macOS's default), `jq`, and the Azure CLI (all included in ubuntu-latest)
 - Azure CLI must be logged in with appropriate permissions
 - SWA must exist and be accessible
 

@@ -57,10 +57,11 @@ runs:
         DIRECTION: ${{ inputs.direction }}
         OVERWRITE: ${{ inputs.overwrite }}
         EXCLUDE_KEYS: ${{ inputs.exclude-keys }}
+        MIN_TRUNCATED: '16'
       run: |
+        # Works with Bash 3.2+ (macOS's default): no inherit_errexit or mapfile, empty arrays are guarded for
+        # set -u, and failures inside $(...) are propagated explicitly with || return.
         set -euo pipefail
-        # Make failures inside $(...) stop the script too, so a failed write is never reported as synced.
-        shopt -s inherit_errexit
 
         write_outputs() {
           {
@@ -88,15 +89,17 @@ runs:
 
         is_excluded() {
           local key="$1" pattern
-          for pattern in "${exclude_patterns[@]}"; do
+          for pattern in ${exclude_patterns[@]+"${exclude_patterns[@]}"}; do
             # shellcheck disable=SC2053 # the unquoted right-hand side enables glob matching
             if [[ "$key" == $pattern ]]; then return 0; fi
           done
           return 1
         }
 
-        # Prints the SWA environment name for a requested environment.
-        # Returns 1 if none exists and 3 if a prefix matches more than one environment.
+        # Prints the SWA environment name for a requested environment: an exact name, the sanitized branch name,
+        # or (only when exactly one environment qualifies) a longer name starting with it, or a name truncated
+        # from it to at least MIN_TRUNCATED characters (SWA limits preview names; 16 is the usual length).
+        # Returns 1 if none exists and 3 if more than one environment qualifies.
         resolve_env() {
           local requested="$1" names sanitized matches count
           if [[ -z "$requested" ]] || [[ "$requested" == "production" ]]; then
@@ -108,8 +111,9 @@ runs:
           sanitized=$(sed 's/[^a-zA-Z0-9]//g' <<<"$requested" | tr '[:upper:]' '[:lower:]')
           if [[ -z "$sanitized" ]]; then return 1; fi
           if grep -qxF -- "$sanitized" <<<"$names"; then echo "$sanitized"; return 0; fi
-          # Fall back to a prefix match only when it identifies exactly one environment.
-          matches=$(awk -v p="$sanitized" 'index($0, p) == 1' <<<"$names")
+          # Fall back to prefix matches in either direction, but only when exactly one environment qualifies.
+          matches=$(awk -v p="$sanitized" -v min="$MIN_TRUNCATED" \
+            'NF && (index($0, p) == 1 || (length($0) >= min && index(p, $0) == 1))' <<<"$names")
           count=$(grep -c . <<<"$matches" || true)
           if [[ "$count" -eq 1 ]]; then echo "$matches"; return 0; fi
           if [[ "$count" -gt 1 ]]; then
@@ -155,22 +159,18 @@ runs:
         echo "Syncing settings: $source_env → $target_env (direction=$DIRECTION, overwrite=$OVERWRITE)"
         if [[ ${#exclude_patterns[@]} -gt 0 ]]; then echo "Excluded keys: ${exclude_patterns[*]}"; fi
 
-        env_args() {
-          if [[ "$1" != "production" ]]; then echo "--environment-name"; echo "$1"; fi
-        }
-
         get_settings() {
-          local -a extra
-          mapfile -t extra < <(env_args "$1")
-          az staticwebapp appsettings list --name "$SWA_NAME" --resource-group "$RESOURCE_GROUP" "${extra[@]}" \
+          local -a extra=()
+          if [[ "$1" != "production" ]]; then extra=(--environment-name "$1"); fi
+          az staticwebapp appsettings list --name "$SWA_NAME" --resource-group "$RESOURCE_GROUP" ${extra[@]+"${extra[@]}"} \
             --query "properties" -o json | jq -c '. // {}'
         }
 
         set_settings() {
           local env_name="$1"; shift
-          local -a extra
-          mapfile -t extra < <(env_args "$env_name")
-          az staticwebapp appsettings set --name "$SWA_NAME" --resource-group "$RESOURCE_GROUP" "${extra[@]}" \
+          local -a extra=()
+          if [[ "$env_name" != "production" ]]; then extra=(--environment-name "$env_name"); fi
+          az staticwebapp appsettings set --name "$SWA_NAME" --resource-group "$RESOURCE_GROUP" ${extra[@]+"${extra[@]}"} \
             --setting-names "$@" > /dev/null
         }
 
@@ -181,8 +181,8 @@ runs:
           local -a pairs=()
           while IFS= read -r encoded; do
             [[ -z "$encoded" ]] && continue
-            key=$(base64 -d <<<"$encoded" | jq -r '.key')
-            value=$(base64 -d <<<"$encoded" | jq -r '.value // empty')
+            key=$(base64 -d <<<"$encoded" | jq -r '.key') || return 1
+            value=$(base64 -d <<<"$encoded" | jq -r '.value // empty') || return 1
             [[ -z "$value" ]] && continue
 
             if is_excluded "$key"; then
@@ -199,8 +199,8 @@ runs:
               continue
             fi
 
-            has_key=$(jq --arg k "$key" 'has($k)' <<<"$to_settings")
-            existing=$(jq -r --arg k "$key" '.[$k] // empty' <<<"$to_settings")
+            has_key=$(jq --arg k "$key" 'has($k)' <<<"$to_settings") || return 1
+            existing=$(jq -r --arg k "$key" '.[$k] // empty' <<<"$to_settings") || return 1
             if [[ "$has_key" != "true" ]] || [[ -z "$existing" ]]; then
               echo "  ADD: $key" >&2
               pairs+=("$key=$value")
@@ -211,7 +211,7 @@ runs:
           done < <(jq -r 'to_entries[] | @base64' <<<"$from_settings")
 
           if [[ ${#pairs[@]} -gt 0 ]]; then
-            set_settings "$to_env" "${pairs[@]}"
+            set_settings "$to_env" "${pairs[@]}" || return 1
           fi
           echo "${#pairs[@]}"
         }
