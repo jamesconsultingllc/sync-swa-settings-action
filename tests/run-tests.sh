@@ -29,7 +29,7 @@ begin() {
   mkdir -p "$CASE_DIR/state/settings" "$CASE_DIR/state/fail" "$CASE_DIR/azure-config"
   IN_STRICT=true; IN_SOURCE=develop; IN_TARGET=production; IN_DIRECTION=one-way; IN_OVERWRITE=false
   IN_EXCLUDE=""; IN_INCLUDE="APP_MODE, API_BASE_URL, FEATURE_FLAG, EXISTING_EMPTY"
-  IN_JQ_FAIL=""; IN_XTRACE=""; IN_SWA_NAME="swa-test"; IN_BASE64_BAD=""
+  IN_JQ_FAIL=""; IN_XTRACE=""; IN_SWA_NAME="swa-test"; IN_BASE64_BAD=""; IN_SHOPT=""
 }
 
 bad() { CASE_FAILED=1; echo "    x $CASE_NAME: $*"; }
@@ -58,17 +58,19 @@ default_fixture() {
 run() {
   rm -rf "$CASE_DIR/before"; cp -R "$CASE_DIR/state/settings" "$CASE_DIR/before"
   : > "$CASE_DIR/github_output"; : > "$CASE_DIR/state/calls.log"
-  local -a opt=()
+  local -a opt=() shopt_opt=()
   local path="$MOCK_BIN:$PATH"
   if [[ "$IN_STRICT" != "absent" ]]; then opt=("STRICT=$IN_STRICT" "INCLUDE_KEYS=$IN_INCLUDE"); fi
   if [[ -n "$IN_JQ_FAIL" ]]; then opt+=("MOCK_JQ_FAIL_ON=$IN_JQ_FAIL"); path="$MOCK_JQ_BIN:$path"; fi
   if [[ -n "$IN_BASE64_BAD" ]]; then path="$MOCK_BASE64_BIN:$path"; fi
   if [[ -n "$IN_XTRACE" ]]; then opt+=("SHELLOPTS=xtrace"); fi
+  # bash -O enables the shell option before the script runs, like an inherited BASHOPTS, on Bash 3.2 as well.
+  if [[ -n "$IN_SHOPT" ]]; then shopt_opt=(-O "$IN_SHOPT"); fi
   env PATH="$path" MOCK_AZ_STATE="$CASE_DIR/state" AZURE_CONFIG_DIR="$CASE_DIR/azure-config" \
     GITHUB_OUTPUT="$CASE_DIR/github_output" SWA_NAME="$IN_SWA_NAME" RESOURCE_GROUP=rg-test \
     SOURCE_ENVIRONMENT="$IN_SOURCE" TARGET_ENVIRONMENT="$IN_TARGET" DIRECTION="$IN_DIRECTION" \
     OVERWRITE="$IN_OVERWRITE" EXCLUDE_KEYS="$IN_EXCLUDE" MIN_TRUNCATED=16 ${opt[@]+"${opt[@]}"} \
-    bash "$SCRIPT" >"$CASE_DIR/stdout" 2>"$CASE_DIR/stderr"
+    bash ${shopt_opt[@]+"${shopt_opt[@]}"} "$SCRIPT" >"$CASE_DIR/stdout" 2>"$CASE_DIR/stderr"
   RC=$?
 }
 
@@ -230,6 +232,42 @@ begin "strict rejects an empty source environment"; IN_SOURCE=""; strict_invalid
 begin "strict rejects an empty target environment"; IN_TARGET=""; strict_invalid ENVIRONMENT_EMPTY; end
 begin "strict rejects an unsafe environment name"; IN_SOURCE="dev elop"; strict_invalid ENVIRONMENT_INVALID; end
 begin "strict rejects a multi-line environment name"; IN_SOURCE=$'develop\nfeaturelongprevi'; strict_invalid ENVIRONMENT_INVALID; end
+
+# "default" is Azure's name for the production environment; it must never act as an alias that sidesteps the
+# production-only safeguards, even when the environment listing contains it.
+reserved_default() { # $1 = source name, $2 = target name, $3 = allowlist; the listing and settings include "default"
+  IN_SOURCE="$1"; IN_TARGET="$2"; IN_INCLUDE="$3"
+  default_fixture; environments develop default Default; settings default '{"APP_MODE":"synthetic-default-mode"}'; run
+  expect_rejected_before_azure ENVIRONMENT_RESERVED
+}
+for spelling in default Default DEFAULT dEfAuLt; do
+  begin "strict rejects '$spelling' as the source environment (it would bypass SOURCE_IS_PRODUCTION)"
+  reserved_default "$spelling" production "APP_MODE"
+  end
+  begin "strict rejects '$spelling' as the target environment (it would bypass the DEVELOPMENT_ production safeguard)"
+  reserved_default develop "$spelling" "APP_MODE, DEVELOPMENT_DEBUG"
+  end
+done
+begin "strict rejects default as source and target alike, without reading or writing"
+reserved_default default default "APP_MODE"
+end
+begin "strict still accepts slot names that merely contain the word default"
+default_fixture; environments develop default-preview predefault; IN_TARGET=default-preview; IN_INCLUDE="APP_MODE"
+settings default-preview '{}'; run
+expect_rc 0; expect_calls "LIST_ENV" "LIST_ENV" "READ develop" "READ default-preview" "SET default-preview APP_MODE"
+end
+
+# An inherited nocasematch must not turn "Production" into an alias of the production slot.
+for spelling in Production PRODUCTION; do
+  begin "strict compares environment names case-sensitively even with nocasematch set: target $spelling"
+  default_fixture; IN_SHOPT=nocasematch; IN_TARGET="$spelling"; run
+  expect_rejected ENVIRONMENT_NOT_FOUND; expect_calls "LIST_ENV" "LIST_ENV"
+  end
+  begin "strict compares environment names case-sensitively even with nocasematch set: source $spelling"
+  default_fixture; IN_SHOPT=nocasematch; IN_SOURCE="$spelling"; run
+  expect_rejected ENVIRONMENT_NOT_FOUND; expect_calls "LIST_ENV"
+  end
+done
 begin "strict never promotes an approved DEVELOPMENT_ key to production"; IN_INCLUDE="APP_MODE, DEVELOPMENT_DEBUG"; strict_invalid APPROVED_KEY_DEV_ONLY; end
 begin "strict lets exclude-keys win over the allowlist, as an error"; IN_EXCLUDE="API_*"; strict_invalid APPROVED_KEY_EXCLUDED; end
 
@@ -237,6 +275,12 @@ begin "an invalid strict value fails before any Azure CLI call"
 IN_STRICT=yes; default_fixture; run
 expect_failed; expect_no_calls; expect_no_outputs; expect_has "strict must be"
 end
+for spelling in FALSE False TRUE True; do
+  begin "strict=$spelling is rejected even with nocasematch set, never read as false or true"
+  IN_STRICT="$spelling"; IN_SHOPT=nocasematch; default_fixture; run
+  expect_failed; expect_no_calls; expect_no_outputs; expect_has "strict must be"
+  end
+done
 
 begin "strict rejects a missing approved key in the source and writes nothing, even for other keys"
 default_fixture; IN_INCLUDE="APP_MODE, NOT_IN_SOURCE"; run

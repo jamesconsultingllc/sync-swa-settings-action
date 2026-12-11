@@ -15,6 +15,10 @@ case $- in *x*) inherited_xtrace=true ;; *) inherited_xtrace=false ;; esac
 set +x
 STRICT="${STRICT:-false}"
 INCLUDE_KEYS="${INCLUDE_KEYS:-}"
+# An inherited nocasematch (BASHOPTS or bash -O) would make "Production" compare equal to "production" and skip the
+# exact-name lookup. Strict mode compares case-sensitively; legacy behaviour is left exactly as it was. The test uses
+# [ ], which nocasematch does not affect, so STRICT=FALSE cannot slip into legacy mode.
+if [ "$STRICT" != "false" ]; then shopt -u nocasematch; fi
 if [[ "$inherited_xtrace" == "true" ]] && [[ "$STRICT" == "false" ]] && [[ -z "${INCLUDE_KEYS//[[:space:],]/}" ]]; then
   set -x
 fi
@@ -152,6 +156,13 @@ strict_parse_include_keys() {
 
 strict_check_environment_input() {
   if [[ -z "$2" ]]; then strict_fail input ENVIRONMENT_EMPTY "$1 must be set explicitly in strict mode"; fi
+  # Azure's own name for the production environment: it reaches production settings under another spelling, which
+  # would bypass the production-only safeguards, so the one spelling "production" is the only accepted one. The
+  # case-insensitive pattern keeps Bash 3.2 compatibility (no ${var,,}).
+  case "$2" in
+    [Dd][Ee][Ff][Aa][Uu][Ll][Tt])
+      strict_fail input ENVIRONMENT_RESERVED "$1 must not be 'default' (Azure's name for the production environment); use 'production'" ;;
+  esac
   if [[ "$2" != "production" ]] && ! strict_matches "$2" "$STRICT_ENVIRONMENT_NAME_RE"; then
     strict_fail input ENVIRONMENT_INVALID "$1 is not a valid exact environment name"
   fi
