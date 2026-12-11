@@ -13,7 +13,8 @@ A GitHub Action to synchronize app settings between Azure Static Web App environ
 - 📝 **Overwrite Mode** - Update existing settings with different values
 - 🎯 **Smart Detection** - Automatically finds environments by pattern matching
 - � **Dev-Only Settings** - Settings prefixed with `DEVELOPMENT_` are never synced to production
-- �📊 **Detailed Logging** - Shows exactly which settings are added or updated
+- 📊 **Detailed Logging** - Shows exactly which settings are added or updated
+- 🔒 **Strict Promotion** - Fail-closed, add-only promotion of an explicit allowlist of non-secret settings (see [Strict Promotion](#strict-promotion))
 
 ## Prerequisites
 
@@ -50,6 +51,8 @@ A GitHub Action to synchronize app settings between Azure Static Web App environ
 | `direction` | Sync direction: "one-way" or "two-way" | No | `one-way` |
 | `overwrite` | Overwrite existing settings with different values | No | `false` |
 | `exclude-keys` | Comma- or newline-separated names or glob patterns (e.g. `GALLERY_*`) never synced in either direction | No | - |
+| `include-keys` | **Strict mode only.** Comma- or newline-separated exact names of the non-secret settings approved for promotion (no globs, `=` or internal whitespace). Required when `strict` is `true`; rejected when it is `false` | No | - |
+| `strict` | `true` for fail-closed, add-only promotion of the `include-keys` allowlist (see [Strict Promotion](#strict-promotion)) | No | `false` |
 
 ## Outputs
 
@@ -277,7 +280,102 @@ Key Vault references (`@Microsoft.KeyVault(...)`) are never copied into non-prod
 environments, because Static Web Apps resolves them only in production. Set plain values for
 previews instead, for example from a separate Key Vault in your workflow.
 
+## Strict Promotion
+
+Strict mode (`strict: 'true'`, available from v1.3.0) promotes a reviewed allowlist of **non-secret** settings
+from a source environment to a target environment (typically `develop` → `production`), failing instead of
+guessing when anything is off. The default (`strict: 'false'`) keeps the behaviour described above, unchanged.
+
+```yaml
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    # Recommended: make this the only workflow that writes production settings (see "Concurrency" below)
+    concurrency:
+      group: swa-production-settings
+      cancel-in-progress: false
+    steps:
+      - name: Azure Login
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Promote approved settings to production
+        uses: jamesconsultingllc/sync-swa-settings-action@v1
+        with:
+          swa-name: my-swa
+          resource-group: my-rg
+          source-environment: develop
+          target-environment: production
+          strict: 'true'
+          include-keys: |
+            VITE_API_BASE_URL
+            VITE_FEATURE_FLAG
+```
+
+### Rules
+
+| Rule | Behaviour |
+|------|-----------|
+| Direction | Source → target only. Strict mode requires `direction: one-way` and `overwrite: 'false'`, and never writes to the source |
+| Allowlist | Only the exact names in `include-keys` are considered. The list is *your* classification of what is non-secret; the action does not detect secrets by name. Secrets stay manually managed in each environment |
+| Add-only | A key that already exists in the target is never changed. **Key existence decides, not truthiness**: an existing empty value is preserved, not refilled |
+| Approved keys must be promotable | Every approved key must exist in the source, whether or not the target already has it. A source value that is empty or whitespace-only, and would be added, stops the promotion. A source value that is (or contains) a Key Vault reference (`@Microsoft.KeyVault(`, any case) stops it |
+| Exclusions win | `exclude-keys` and the `DEVELOPMENT_` prefix rule (when the target is `production`) still apply: an approved key they match is an **error**, never a silent skip and never copied |
+| Exact environments | Source and target must be set explicitly (`production` for the production slot) and are matched by exact name: no sanitizing, no prefix or truncation matching, no empty-means-production. A missing, ambiguous or identical source/target fails the step; a missing target is **not** a warning with exit code 0 |
+| Well-formed data | Settings returned by the Azure CLI must be a single JSON object; anything else fails |
+| All or nothing | Every approved key is validated before the single write. If any fails, nothing is written and no step outputs are set |
+| No values in logs | Setting values are never printed, including in Azure CLI and `jq` errors, whose output is discarded. Failures report only a phase, a stable error code and the CLI's exit status |
+
+All inputs (`include-keys` entries, `direction`, `overwrite`, environment names, the `exclude-keys` and
+`DEVELOPMENT_` conflicts) are validated **before** any Azure CLI call. An invalid `include-keys` entry is reported by
+position only, because it may be a pasted `NAME=value`. `include-keys` entries may be separated by commas or newlines;
+surrounding whitespace and blank entries are ignored, and duplicates are collapsed. `include-keys` with
+`strict: 'false'` is rejected rather than ignored, so an allowlist can never be silently inactive.
+
+Failures look like `::error::Strict promotion failed (phase=read-source, code=AZ_CLI_FAILED, exit-status=1): ...`.
+Codes include `INCLUDE_KEYS_EMPTY`, `INCLUDE_KEYS_INVALID`, `DIRECTION_INVALID`, `OVERWRITE_INVALID`,
+`ENVIRONMENT_EMPTY`, `ENVIRONMENT_INVALID`, `ENVIRONMENT_SAME`, `ENVIRONMENT_NOT_FOUND`, `ENVIRONMENT_AMBIGUOUS`,
+`APPROVED_KEY_EXCLUDED`, `APPROVED_KEY_DEV_ONLY`, `AZ_CLI_FAILED`, `SETTINGS_MALFORMED` and
+`APPROVED_KEYS_REJECTED` (per-key reasons are listed above it, by name only).
+
+### Migrating from a legacy promotion
+
+Add `strict: 'true'` and an `include-keys` list to the existing promotion step. Differences to expect:
+
+| | Legacy (`strict: 'false'`) | Strict |
+|---|---|---|
+| Which settings | Every setting not excluded | Only `include-keys` |
+| Target value is empty | Treated as missing and filled in | Preserved (key exists) |
+| Source value empty | Skipped | Error if it would be added |
+| Key Vault reference in source | Copied to production | Error |
+| Missing target environment | Warning, exit code 0 | Error |
+| Environment names | Fuzzy (sanitized / prefix / truncated) | Exact |
+| `DEVELOPMENT_` key to production | Skipped | Error if approved |
+| Azure CLI / `jq` output | Passed through to the log | Discarded |
+
+Outputs (`settings-synced`, `source-to-target-count`, `target-to-source-count`) keep their meaning; the last is always `0`.
+Secrets are not promoted at all: keep setting them by hand in each environment.
+
+### Concurrency: a residual read-modify-write race
+
+`az staticwebapp appsettings set` reads the environment's current settings, merges the new ones and writes the whole
+set back. That is not atomic, and the action cannot make it so. A change made to the target by anything else
+(another workflow, the portal, the CLI) between the CLI's read and its write can be lost. The target read done by
+strict mode to plan the promotion is a check, not a lock.
+
+**Require an exclusive writer for the target's settings while a promotion runs**: route every workflow that writes
+production settings through one `concurrency` group (as above) with `cancel-in-progress: false`, and avoid manual
+edits during the run. Without that, preservation of concurrent external edits cannot be guaranteed.
+
+Setting values are passed to the Azure CLI as command-line arguments, as in every mode; run this action only on
+runners you trust.
+
 ## Environment Detection
+
+This section describes the default (`strict: 'false'`) behaviour. Strict mode matches environment names exactly.
 
 The action automatically finds environments by pattern matching:
 
@@ -292,6 +390,8 @@ The action automatically finds environments by pattern matching:
 
 ## Error Handling
 
+These describe the default mode; strict mode fails on every problem instead (see [Strict Promotion](#strict-promotion)).
+
 - **Missing target environment**: Logs a warning and lists available environments
 - **Missing source environment**: Fails and lists available environments
 - **Ambiguous environment name**: Fails and lists the matching environments
@@ -303,6 +403,15 @@ The action automatically finds environments by pattern matching:
 - GitHub Actions runner with `bash` 3.2 or later (including macOS's default), `jq`, and the Azure CLI (all included in ubuntu-latest)
 - Azure CLI must be logged in with appropriate permissions
 - SWA must exist and be accessible
+
+## Development
+
+The action logic lives in [`scripts/sync-settings.sh`](scripts/sync-settings.sh). The tests run that script against a
+mock Azure CLI, so they need no Azure access and use only synthetic values:
+
+```bash
+bash tests/run-tests.sh   # needs bash and jq
+```
 
 ## Related Actions
 
