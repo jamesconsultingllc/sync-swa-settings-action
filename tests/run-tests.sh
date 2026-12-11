@@ -8,6 +8,7 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SCRIPT="$ROOT/scripts/sync-settings.sh"
 MOCK_BIN="$ROOT/tests/mock-bin"
+MOCK_JQ_BIN="$ROOT/tests/mock-jq"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
@@ -27,6 +28,7 @@ begin() {
   mkdir -p "$CASE_DIR/state/settings" "$CASE_DIR/state/fail" "$CASE_DIR/azure-config"
   IN_STRICT=true; IN_SOURCE=develop; IN_TARGET=production; IN_DIRECTION=one-way; IN_OVERWRITE=false
   IN_EXCLUDE=""; IN_INCLUDE="APP_MODE, API_BASE_URL, FEATURE_FLAG, EXISTING_EMPTY"
+  IN_JQ_FAIL=""; IN_XTRACE=""
 }
 
 bad() { CASE_FAILED=1; echo "    x $CASE_NAME: $*"; }
@@ -56,8 +58,11 @@ run() {
   rm -rf "$CASE_DIR/before"; cp -R "$CASE_DIR/state/settings" "$CASE_DIR/before"
   : > "$CASE_DIR/github_output"; : > "$CASE_DIR/state/calls.log"
   local -a opt=()
+  local path="$MOCK_BIN:$PATH"
   if [[ "$IN_STRICT" != "absent" ]]; then opt=("STRICT=$IN_STRICT" "INCLUDE_KEYS=$IN_INCLUDE"); fi
-  env PATH="$MOCK_BIN:$PATH" MOCK_AZ_STATE="$CASE_DIR/state" AZURE_CONFIG_DIR="$CASE_DIR/azure-config" \
+  if [[ -n "$IN_JQ_FAIL" ]]; then opt+=("MOCK_JQ_FAIL_ON=$IN_JQ_FAIL"); path="$MOCK_JQ_BIN:$path"; fi
+  if [[ -n "$IN_XTRACE" ]]; then opt+=("SHELLOPTS=xtrace"); fi
+  env PATH="$path" MOCK_AZ_STATE="$CASE_DIR/state" AZURE_CONFIG_DIR="$CASE_DIR/azure-config" \
     GITHUB_OUTPUT="$CASE_DIR/github_output" SWA_NAME=swa-test RESOURCE_GROUP=rg-test \
     SOURCE_ENVIRONMENT="$IN_SOURCE" TARGET_ENVIRONMENT="$IN_TARGET" DIRECTION="$IN_DIRECTION" \
     OVERWRITE="$IN_OVERWRITE" EXCLUDE_KEYS="$IN_EXCLUDE" MIN_TRUNCATED=16 ${opt[@]+"${opt[@]}"} \
@@ -95,7 +100,7 @@ expect_unchanged() { if ! diff -r "$CASE_DIR/before" "$CASE_DIR/state/settings" 
 
 # A strict run that must stop: non-zero, the given code, nothing written, no outputs, nothing leaked.
 expect_rejected() {
-  expect_failed; expect_has "code=$1"; expect_no_writes; expect_no_outputs; expect_no_leak; expect_unchanged
+  expect_failed; expect_has "code=$1"; expect_has "nothing was written"; expect_no_writes; expect_no_outputs; expect_no_leak; expect_unchanged
 }
 # Same, for input problems that must be caught before any Azure CLI call.
 expect_rejected_before_azure() { expect_rejected "$1"; expect_no_calls; }
@@ -139,7 +144,7 @@ end
 
 begin "strict resolves exact environment names, not fuzzy matches (prefix of a longer slot)"
 default_fixture; environments developer develop-2 featurelongprevi; run
-expect_rejected ENVIRONMENT_NOT_FOUND; expect_calls "LIST_ENV"; expect_has "  developer"; expect_lacks "::warning::"
+expect_rejected ENVIRONMENT_NOT_FOUND; expect_calls "LIST_ENV"; expect_lacks "developer"; expect_lacks "Available environments"; expect_lacks "::warning::"
 end
 
 begin "strict does not fall back to the sanitized or truncated slot name"
@@ -167,9 +172,9 @@ default_fixture; printf 'develop\r\nfeaturelongprevi\r\n' > "$CASE_DIR/state/env
 expect_rc 0
 end
 
-begin "strict fails when source and target are both production"
+begin "strict rejects production as source even when the target is production too"
 default_fixture; IN_SOURCE=production; run
-expect_rejected_before_azure ENVIRONMENT_SAME
+expect_rejected_before_azure SOURCE_IS_PRODUCTION
 end
 
 begin "strict fails when source and target are the same slot"
@@ -177,11 +182,15 @@ default_fixture; IN_TARGET=develop; run
 expect_rejected_before_azure ENVIRONMENT_SAME
 end
 
-begin "strict can promote between other environments (generic one-way semantics, no reverse writes)"
-default_fixture; IN_SOURCE=production; IN_TARGET=develop; IN_INCLUDE="SECRET_TOKEN"
-settings production '{"SECRET_TOKEN":"synthetic-prod-secret"}'; settings develop '{"OTHER":"synthetic-x"}'
-run
-expect_rc 0; expect_calls "LIST_ENV" "READ production" "READ develop" "SET develop SECRET_TOKEN"; expect_no_leak
+begin "strict never uses production as the source, so settings cannot flow from production back to develop"
+default_fixture; IN_SOURCE=production; IN_TARGET=develop; IN_INCLUDE="SECRET_TOKEN"; run
+expect_rejected_before_azure SOURCE_IS_PRODUCTION
+end
+
+begin "strict can promote between non-production environments (one-way, no reverse writes)"
+default_fixture; IN_SOURCE=develop; IN_TARGET=featurelongprevi; IN_INCLUDE="APP_MODE"
+settings featurelongprevi '{"OTHER":"synthetic-x"}'; run
+expect_rc 0; expect_calls "LIST_ENV" "LIST_ENV" "READ develop" "READ featurelongprevi" "SET featurelongprevi APP_MODE"; expect_no_leak
 end
 
 begin "strict allows DEVELOPMENT_ keys outside production"
@@ -236,7 +245,12 @@ empty_source_value() { # raw JSON value for EMPTY_IN_SOURCE
 begin "strict stops on an empty source value that would be added"; empty_source_value '""'; end
 begin "strict stops on a whitespace-only source value that would be added"; empty_source_value '"  \t "'; end
 begin "strict stops on a null source value that would be added"; empty_source_value 'null'; end
-begin "strict stops on a non-string source value"; empty_source_value '123'; end
+
+begin "strict stops on a source value containing a NUL character, which cannot be written faithfully"
+default_fixture; IN_INCLUDE="APP_MODE, NUL_VALUE"
+settings develop '{"APP_MODE":"synthetic-dev-mode","NUL_VALUE":"synthetic-a\u0000b"}'; run
+expect_rejected APPROVED_KEYS_REJECTED; expect_has "NUL_VALUE"; expect_has "NUL character"
+end
 
 begin "strict leaves a key alone when its source value is empty but the target already has it"
 default_fixture; IN_INCLUDE="APP_MODE, EMPTY_IN_SOURCE"
@@ -271,7 +285,10 @@ malformed() { # which environment's read is malformed, raw content
   default_fixture; settings "$1" "$2"; run
   expect_rejected SETTINGS_MALFORMED
 }
-for variant in 'not json synthetic-garbage' '[]' 'null' '"synthetic-string"' '' '{"APP_MODE":"synthetic-a"} {"B":"synthetic-b"}' '{"APP_MODE":"synthetic-truncated'; do
+# The wrapped and non-flat variants matter most: {"properties": {...}} would otherwise make every real target key
+# look absent and let a present key be "added" (overwritten by the CLI's read-modify-write).
+for variant in 'not json synthetic-garbage' '[]' 'null' '"synthetic-string"' '' '{"APP_MODE":"synthetic-a"} {"B":"synthetic-b"}' '{"APP_MODE":"synthetic-truncated' \
+  '{"properties":{"APP_MODE":"synthetic-wrapped"}}' '{"APP_MODE":123}' '{"APP_MODE":true}' '{"APP_MODE":["synthetic-a"]}'; do
   begin "strict rejects malformed source settings data: ${variant:-<empty>}"; malformed develop "$variant"; expect_has "phase=read-source"; end
   begin "strict rejects malformed target settings data: ${variant:-<empty>}"; malformed production "$variant"; expect_has "phase=read-target"; end
 done
@@ -288,11 +305,43 @@ begin "strict reports a target read failure without leaking CLI output"
 default_fixture; fail_op list-settings.production 5; run
 expect_rejected AZ_CLI_FAILED; expect_has "phase=read-target"; expect_has "exit-status=5"
 end
-begin "strict reports a write failure, with no success outputs and no leak"
+begin "strict reports a write failure as an unknown outcome: no success outputs, no leak, no 'nothing was written'"
 default_fixture; fail_op set 9; run
 expect_failed; expect_has "code=AZ_CLI_FAILED"; expect_has "phase=write"; expect_has "exit-status=9"
+expect_has "may have been applied"; expect_has "inspect the target"; expect_lacks "nothing was written"; expect_lacks "retry"
 expect_no_outputs; expect_no_leak; expect_unchanged
 expect_calls "LIST_ENV" "READ develop" "READ production" "SET production API_BASE_URL,APP_MODE"
+end
+
+# Every jq program of the strict path must propagate failure (inside $(...), pipelines and here-strings alike);
+# each fragment below identifies one program, and the mock jq fails it while printing synthetic output.
+jq_failure() { # $1 = fragment of the jq program to break, $2 = expected error code
+  begin "strict stops, writing nothing, when jq fails in: $1"
+  default_fixture; IN_JQ_FAIL="$1"; run
+  expect_rejected "$2"
+  end
+}
+jq_failure 'split("\n")' INCLUDE_KEYS_UNPARSEABLE
+jq_failure 'test($re) | not' INCLUDE_KEYS_UNPARSEABLE
+jq_failure 'unique' INCLUDE_KEYS_UNPARSEABLE
+jq_failure '$v | test($re)' ENVIRONMENT_INVALID
+jq_failure 'any($keys[]' SETTINGS_MALFORMED
+jq_failure '(keys)' SETTINGS_MALFORMED
+jq_failure 'casevariant' PLAN_FAILED
+jq_failure '. + [$k]' PLAN_FAILED
+jq_failure '@base64' PLAN_FAILED
+
+begin "strict logs no values when tracing is inherited (SHELLOPTS=xtrace)"
+default_fixture; IN_XTRACE=1; run
+expect_rc 0; expect_outputs true 2 0; expect_no_leak
+end
+begin "strict does not trace a pasted NAME=value under inherited tracing"
+default_fixture; IN_XTRACE=1; IN_INCLUDE=$'APP_MODE\nAPI_KEY=synthetic-pasted-secret'; run
+expect_rejected_before_azure INCLUDE_KEYS_INVALID
+end
+
+begin "strict reads exclude-keys separated by commas, newlines and whitespace"
+IN_EXCLUDE=$' NOPE_ONE ,\n  API_* \r\n'; strict_invalid APPROVED_KEY_EXCLUDED
 end
 
 # ---------- legacy mode (strict=false) ----------
@@ -320,6 +369,13 @@ end
 begin "legacy: DEVELOPMENT_ and excluded keys are not synced to production"
 legacy_fixture; IN_TARGET=production; IN_EXCLUDE="GALLERY_*"
 settings develop '{"PLAIN":"synthetic-plain","DEVELOPMENT_DEBUG":"synthetic-dbg","GALLERY_X":"synthetic-gallery"}'
+settings production '{}'; run
+expect_rc 0; expect_calls "LIST_ENV" "READ develop" "READ production" "SET production PLAIN"
+end
+
+begin "legacy: exclude-keys accepts comma, newline and whitespace separators"
+legacy_fixture; IN_TARGET=production; IN_EXCLUDE=$'GALLERY_X,\n  GALLERY_Y ,GALLERY_Z\r\n'
+settings develop '{"PLAIN":"synthetic-plain","GALLERY_X":"synthetic-1","GALLERY_Y":"synthetic-2","GALLERY_Z":"synthetic-3"}'
 settings production '{}'; run
 expect_rc 0; expect_calls "LIST_ENV" "READ develop" "READ production" "SET production PLAIN"
 end

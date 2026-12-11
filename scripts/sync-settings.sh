@@ -10,6 +10,9 @@
 set -euo pipefail
 
 STRICT="${STRICT:-false}"
+# Strict mode never lets a value reach the log, so tracing (for example an inherited SHELLOPTS=xtrace) is switched off
+# before any input is read.
+if [[ "$STRICT" == "true" ]]; then set +x; fi
 INCLUDE_KEYS="${INCLUDE_KEYS:-}"
 
 write_outputs() {
@@ -37,11 +40,14 @@ if [[ "$STRICT" == "false" ]] && [[ -n "${INCLUDE_KEYS//[[:space:],]/}" ]]; then
 fi
 
 exclude_patterns=()
+# Parameter expansion rather than a process substitution: a failing subprocess there would silently leave the
+# exclusions empty.
+newline=$'\n'
 while IFS= read -r pattern; do
   pattern="${pattern#"${pattern%%[![:space:]]*}"}"
   pattern="${pattern%"${pattern##*[![:space:]]}"}"
   if [[ -n "$pattern" ]]; then exclude_patterns+=("$pattern"); fi
-done < <(tr ',' '\n' <<<"$EXCLUDE_KEYS")
+done <<<"${EXCLUDE_KEYS//,/$newline}"
 
 is_excluded() {
   local key="$1" pattern
@@ -56,15 +62,19 @@ is_excluded() {
 # Strict promotion (strict=true)
 #
 # Add-only promotion of an explicit allowlist (include-keys) of non-secret settings from the source environment to
-# the target environment. Invariants:
+# the target environment. Production is never a source: promotion always flows towards it. Invariants:
 #   * Fail closed: any invalid input, lookup failure, malformed data or unpromotable key stops the step with a
-#     non-zero status BEFORE anything is written, and no step output is produced.
+#     non-zero status BEFORE anything is written, and no step output is produced. If the single write itself fails
+#     or times out, the outcome is unknown (the CLI may have applied it, wholly or partly); that failure says so.
 #   * Environments are resolved by exact name only (no sanitizing, no prefix matching).
 #   * Writes only ever go to the target, only for keys absent from it, in a single Azure CLI call. Target entries
 #     are never overwritten, including empty ones: existing key membership decides, not truthiness.
-#   * Setting values are never printed. Azure CLI and jq stderr are discarded; failures report only a phase, a
-#     stable code and the Azure CLI exit status. Only the allowlisted names (validated to a safe character set)
-#     are echoed; an invalid include-keys entry is reported by position because it may be a pasted NAME=value.
+#   * Setting values are never printed. Tracing is off, Azure CLI and jq stderr are discarded, and failures report
+#     only a phase, a stable code and the Azure CLI exit status. Only the allowlisted names (validated to a safe
+#     character set) are echoed; an invalid include-keys entry is reported by position because it may be a pasted
+#     NAME=value, and the raw list only ever travels on stdin.
+#   * Settings data must be a single flat JSON object of strings (or nulls); anything else is malformed, so a
+#     wrapped or nested response can never make an existing key look absent.
 #   * Only allowlisted source values and the target's key names are kept after reading.
 # =====================================================================================================================
 
@@ -77,26 +87,28 @@ STRICT_ENVIRONMENT_NAME_RE='\A[A-Za-z0-9][A-Za-z0-9._-]*\z'
 STRICT_PLAN_JQ='
   . as $src
   | reduce $approved[] as $k (
-      {missing: [], notstring: [], keyvault: [], empty: [], casevariant: [], present: [], add: []};
+      {missing: [], keyvault: [], empty: [], unwritable: [], casevariant: [], present: [], add: []};
       if ($src | has($k) | not) then .missing += [$k]
       else
         $src[$k] as $v
-        | if $v != null and ($v | type) != "string" then .notstring += [$k]
-          elif ($v | type) == "string" and ($v | ascii_downcase | contains("@microsoft.keyvault(")) then .keyvault += [$k]
+        | if $v != null and ($v | ascii_downcase | contains("@microsoft.keyvault(")) then .keyvault += [$k]
           elif any($target[]; . == $k) then .present += [$k]
           elif any($target[]; ascii_downcase == ($k | ascii_downcase)) then .casevariant += [$k]
           elif $v == null or ($v | test("\\A\\s*\\z")) then .empty += [$k]
+          elif $v | explode | any(.[]; . == 0) then .unwritable += [$k]
           else .add += [$k]
           end
       end)
   | . as $plan
-  | ("missing", "notstring", "keyvault", "empty", "casevariant", "present", "add") as $c
+  | ("missing", "keyvault", "empty", "unwritable", "casevariant", "present", "add") as $c
   | $plan[$c][] | [$c, .] | @tsv'
 
 strict_fail() {
-  local msg="::error::Strict promotion failed (phase=$1, code=$2"
+  local msg="::error::Strict promotion failed (phase=$1, code=$2" suffix="; nothing was written"
+  # After the write has started, the outcome is unknown, so never claim that nothing changed.
+  if [[ "$1" == "write" ]]; then suffix=""; fi
   if [[ -n "${4:-}" ]]; then msg+=", exit-status=$4"; fi
-  echo "$msg): $3"
+  echo "$msg): $3$suffix"
   exit 1
 }
 
@@ -108,8 +120,8 @@ strict_matches() { jq -en --arg v "$1" --arg re "$2" '$v | test($re)' >/dev/null
 # Sets APPROVED_JSON (sorted, de-duplicated JSON array), APPROVED_LINES (one name per line) and APPROVED_COUNT.
 strict_parse_include_keys() {
   local entries bad rc=0
-  entries=$(strict_jq -cn --arg raw "$INCLUDE_KEYS" \
-    '[$raw | split("\n")[] | split(",")[] | sub("^\\s+"; "") | sub("\\s+$"; "") | select(length > 0)]') || rc=$?
+  entries=$(strict_jq -cRs \
+    '[split("\n")[] | split(",")[] | sub("^\\s+"; "") | sub("\\s+$"; "") | select(length > 0)]' <<<"$INCLUDE_KEYS") || rc=$?
   if [[ $rc -ne 0 ]]; then strict_fail input INCLUDE_KEYS_UNPARSEABLE "include-keys could not be parsed" "$rc"; fi
   bad=$(strict_jq -r --arg re "$STRICT_SETTING_NAME_RE" \
     'to_entries[] | select(.value | test($re) | not) | .key + 1' <<<"$entries") || rc=$?
@@ -146,19 +158,17 @@ strict_require_environment() {
     if [[ "$line" == "$requested" ]]; then count=$((count + 1)); fi
   done <<<"$names"
   if [[ $count -eq 1 ]]; then return 0; fi
+  # No listing of what exists: CLI output is never echoed, not even filtered.
   if [[ $count -eq 0 ]]; then
-    echo "Available environments:"
-    # Indented and reduced to a safe character set so an odd name can never form a workflow command.
-    LC_ALL=C tr -cd 'A-Za-z0-9._\n-' <<<"$names" | while IFS= read -r line; do
-      if [[ -n "$line" ]]; then echo "  $line"; fi
-    done
     strict_fail "resolve-$label" ENVIRONMENT_NOT_FOUND "no environment is named exactly '$requested'"
   fi
   strict_fail "resolve-$label" ENVIRONMENT_AMBIGUOUS "more than one environment is named exactly '$requested'"
 }
 
 # strict_fetch_settings ENV PHASE JQ_TRANSFORM [JQ_ARGS...] -> sets FETCHED to the transformed settings object.
-# The CLI output must be exactly one JSON object; anything else is malformed. Only the transform's result is kept.
+# The CLI output must be exactly one flat JSON object whose values are strings or nulls; anything else (including a
+# wrapper such as {"properties": {...}}, which would make every real key look absent) is malformed. Only the
+# transform's result is kept.
 strict_fetch_settings() {
   local env_name="$1" phase="$2" transform="$3" raw rc=0
   shift 3
@@ -168,7 +178,7 @@ strict_fetch_settings() {
     ${extra[@]+"${extra[@]}"} --query "properties" -o json) || rc=$?
   if [[ $rc -ne 0 ]]; then strict_fail "$phase" AZ_CLI_FAILED "could not read settings" "$rc"; fi
   FETCHED=$(strict_jq -sc "$@" \
-    "if length == 1 and (.[0] | type) == \"object\" then .[0] | ($transform) else error(\"malformed\") end" \
+    "if length == 1 and (.[0] | type) == \"object\" and (.[0] | all(.[]; . == null or type == \"string\")) then .[0] | ($transform) else error(\"malformed\") end" \
     <<<"$raw") || rc=$?
   if [[ $rc -ne 0 ]] || [[ -z "$FETCHED" ]]; then
     strict_fail "$phase" SETTINGS_MALFORMED "the Azure CLI returned settings data in an unexpected format"
@@ -177,7 +187,7 @@ strict_fetch_settings() {
 
 strict_main() {
   set +x
-  local key category b64 value rc=0 error_count=0 plan_lines add_json add_lines source_json target_json
+  local key category b64 value rc=0 error_count=0 add_count=0 plan_lines add_json add_lines source_json target_json
   local -a pairs=()
 
   # --- 1. Inputs: everything is validated before the first Azure CLI call. ---
@@ -185,6 +195,9 @@ strict_main() {
   if [[ "$OVERWRITE" != "false" ]]; then strict_fail input OVERWRITE_INVALID "strict=true requires overwrite=false"; fi
   strict_check_environment_input source-environment "$SOURCE_ENVIRONMENT"
   strict_check_environment_input target-environment "$TARGET_ENVIRONMENT"
+  if [[ "$SOURCE_ENVIRONMENT" == "production" ]]; then
+    strict_fail input SOURCE_IS_PRODUCTION "production is never a strict source; settings are only promoted towards it"
+  fi
   if [[ "$SOURCE_ENVIRONMENT" == "$TARGET_ENVIRONMENT" ]]; then
     strict_fail input ENVIRONMENT_SAME "source and target are the same environment"
   fi
@@ -223,13 +236,13 @@ strict_main() {
       missing) echo "  ERROR (approved key missing from source): $key"; error_count=$((error_count + 1)) ;;
       empty) echo "  ERROR (approved key is empty in source and absent from target): $key"; error_count=$((error_count + 1)) ;;
       keyvault) echo "  ERROR (source value is a Key Vault reference; secrets are managed manually): $key"; error_count=$((error_count + 1)) ;;
-      notstring) echo "  ERROR (source value is not a string): $key"; error_count=$((error_count + 1)) ;;
+      unwritable) echo "  ERROR (source value contains a NUL character and cannot be written): $key"; error_count=$((error_count + 1)) ;;
       casevariant) echo "  ERROR (target has a key differing only by case; refusing to guess): $key"; error_count=$((error_count + 1)) ;;
     esac
   done <<<"$plan_lines"
   if [[ $rc -ne 0 ]]; then strict_fail plan PLAN_FAILED "could not evaluate the approved keys" "$rc"; fi
   if [[ $error_count -gt 0 ]]; then
-    strict_fail plan APPROVED_KEYS_REJECTED "$error_count approved key(s) cannot be promoted; nothing was written"
+    strict_fail plan APPROVED_KEYS_REJECTED "$error_count approved key(s) cannot be promoted"
   fi
 
   # --- 5. Single write to the target. ---
@@ -241,22 +254,26 @@ strict_main() {
     value=$(printf '%s' "$b64" | base64 -d && printf x) || rc=$?
     if [[ $rc -ne 0 ]]; then strict_fail plan PLAN_FAILED "could not decode a value to promote" "$rc"; fi
     pairs+=("$key=${value%x}")
+    add_count=$((add_count + 1))
   done <<<"$add_lines"
 
-  if [[ ${#pairs[@]} -gt 0 ]]; then
+  if [[ $add_count -gt 0 ]]; then
     local -a extra=()
     if [[ "$TARGET_ENVIRONMENT" != "production" ]]; then extra=(--environment-name "$TARGET_ENVIRONMENT"); fi
     strict_az staticwebapp appsettings set --name "$SWA_NAME" --resource-group "$RESOURCE_GROUP" \
       ${extra[@]+"${extra[@]}"} --setting-names "${pairs[@]}" >/dev/null || rc=$?
-    if [[ $rc -ne 0 ]]; then strict_fail write AZ_CLI_FAILED "could not write the new settings" "$rc"; fi
+    if [[ $rc -ne 0 ]]; then
+      # The CLI may have applied the change (in whole or in part) before it failed or timed out.
+      strict_fail write AZ_CLI_FAILED "the write to the target failed or timed out, so it may have been applied in whole or in part; inspect the target's settings before running again" "$rc"
+    fi
   fi
 
-  if [[ ${#pairs[@]} -gt 0 ]]; then write_outputs true "${#pairs[@]}" 0; else write_outputs false 0 0; fi
+  if [[ $add_count -gt 0 ]]; then write_outputs true "$add_count" 0; else write_outputs false 0 0; fi
   echo ""
   echo "=== Summary ==="
-  echo "Source → Target: ${#pairs[@]}"
+  echo "Source → Target: $add_count"
   echo "Target → Source: 0"
-  echo "Total synced: ${#pairs[@]}"
+  echo "Total synced: $add_count"
 }
 
 if [[ "$STRICT" == "true" ]]; then

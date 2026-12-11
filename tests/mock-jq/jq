@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# jq wrapper for failure-injection tests (tests/run-tests.sh puts it first on PATH only for those cases).
+# It delegates to the real jq, except that it fails, printing synthetic output on both streams, whenever the
+# arguments contain $MOCK_JQ_FAIL_ON (which identifies a jq program by a fragment of its text).
+if [[ -n "${MOCK_JQ_FAIL_ON:-}" ]] && [[ "$*" == *"$MOCK_JQ_FAIL_ON"* ]]; then
+  echo "synthetic-jq-stdout"
+  echo "synthetic-jq-stderr" >&2
+  exit 5
+fi
+self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PATH="${PATH//"$self_dir:"/}"
+exec jq "$@"
