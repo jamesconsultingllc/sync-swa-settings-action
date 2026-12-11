@@ -340,13 +340,14 @@ surrounding whitespace and blank entries are ignored, and duplicates are collaps
 The promotion ends with one `az staticwebapp appsettings set` call. If that call fails (`phase=write`) or the job times
 out or is cancelled while it runs, the Azure CLI may already have applied the change, wholly or partly, before the
 failure was reported. Step outputs are not set in that case, which does **not** mean nothing changed. Do not simply
-re-run: first inspect the target's settings (in the Azure portal, or with `az staticwebapp appsettings list
---query "keys(properties)"`, which lists names only) to see which approved keys now exist, then decide. The earlier
-phases (`input`, `resolve-*`, `read-*`, `plan`) fail before anything is written, and say so with `nothing was
+re-run: first inspect the target's settings (in the Azure portal, or with `az staticwebapp appsettings list --name
+<swa-name> --resource-group <resource-group> --query "keys(properties)"`, which lists names only; add
+`--environment-name <slot>` when the target is not production) to see which approved keys now exist, then decide. The
+earlier phases (`input`, `resolve-*`, `read-*`, `plan`) fail before anything is written, and say so with `nothing was
 written`; the `write` phase never does.
 
 Failures look like `::error::Strict promotion failed (phase=read-source, code=AZ_CLI_FAILED, exit-status=1): ...`.
-Codes include `INCLUDE_KEYS_EMPTY`, `INCLUDE_KEYS_INVALID`, `DIRECTION_INVALID`, `OVERWRITE_INVALID`,
+Codes include `SWA_NAME_REQUIRED`, `RESOURCE_GROUP_REQUIRED`, `INCLUDE_KEYS_EMPTY`, `INCLUDE_KEYS_INVALID`, `DIRECTION_INVALID`, `OVERWRITE_INVALID`,
 `ENVIRONMENT_EMPTY`, `ENVIRONMENT_INVALID`, `SOURCE_IS_PRODUCTION`, `ENVIRONMENT_SAME`, `ENVIRONMENT_NOT_FOUND`,
 `ENVIRONMENT_AMBIGUOUS`, `APPROVED_KEY_EXCLUDED`, `APPROVED_KEY_DEV_ONLY`, `AZ_CLI_FAILED`, `SETTINGS_MALFORMED`,
 `INCLUDE_KEYS_UNPARSEABLE`, `PLAN_FAILED` and `APPROVED_KEYS_REJECTED` (per-key reasons are listed above it, by name

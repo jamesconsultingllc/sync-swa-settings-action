@@ -28,7 +28,7 @@ begin() {
   mkdir -p "$CASE_DIR/state/settings" "$CASE_DIR/state/fail" "$CASE_DIR/azure-config"
   IN_STRICT=true; IN_SOURCE=develop; IN_TARGET=production; IN_DIRECTION=one-way; IN_OVERWRITE=false
   IN_EXCLUDE=""; IN_INCLUDE="APP_MODE, API_BASE_URL, FEATURE_FLAG, EXISTING_EMPTY"
-  IN_JQ_FAIL=""; IN_XTRACE=""
+  IN_JQ_FAIL=""; IN_XTRACE=""; IN_SWA_NAME="swa-test"
 }
 
 bad() { CASE_FAILED=1; echo "    x $CASE_NAME: $*"; }
@@ -63,7 +63,7 @@ run() {
   if [[ -n "$IN_JQ_FAIL" ]]; then opt+=("MOCK_JQ_FAIL_ON=$IN_JQ_FAIL"); path="$MOCK_JQ_BIN:$path"; fi
   if [[ -n "$IN_XTRACE" ]]; then opt+=("SHELLOPTS=xtrace"); fi
   env PATH="$path" MOCK_AZ_STATE="$CASE_DIR/state" AZURE_CONFIG_DIR="$CASE_DIR/azure-config" \
-    GITHUB_OUTPUT="$CASE_DIR/github_output" SWA_NAME=swa-test RESOURCE_GROUP=rg-test \
+    GITHUB_OUTPUT="$CASE_DIR/github_output" SWA_NAME="$IN_SWA_NAME" RESOURCE_GROUP=rg-test \
     SOURCE_ENVIRONMENT="$IN_SOURCE" TARGET_ENVIRONMENT="$IN_TARGET" DIRECTION="$IN_DIRECTION" \
     OVERWRITE="$IN_OVERWRITE" EXCLUDE_KEYS="$IN_EXCLUDE" MIN_TRUNCATED=16 ${opt[@]+"${opt[@]}"} \
     bash "$SCRIPT" >"$CASE_DIR/stdout" 2>"$CASE_DIR/stderr"
@@ -330,6 +330,12 @@ jq_failure '(keys)' SETTINGS_MALFORMED
 jq_failure 'casevariant' PLAN_FAILED
 jq_failure '. + [$k]' PLAN_FAILED
 jq_failure '@base64' PLAN_FAILED
+jq_failure '=-r .[]' INCLUDE_KEYS_UNPARSEABLE
+jq_failure '=length' INCLUDE_KEYS_UNPARSEABLE
+
+begin "strict reports a missing swa-name with a phase and code"; IN_SWA_NAME=""; strict_invalid SWA_NAME_REQUIRED; end
+begin "strict reports an unknown direction with a phase and code"; IN_DIRECTION=sideways; strict_invalid DIRECTION_INVALID; end
+begin "strict reports an unknown overwrite value with a phase and code"; IN_OVERWRITE=maybe; strict_invalid OVERWRITE_INVALID; end
 
 begin "strict logs no values when tracing is inherited (SHELLOPTS=xtrace)"
 default_fixture; IN_XTRACE=1; run
@@ -423,6 +429,19 @@ legacy_fixture; IN_INCLUDE="A"; run
 expect_failed; expect_no_calls; expect_no_outputs; expect_has "include-keys is only supported with strict=true"
 end
 
+begin "tracing stays off for a pasted NAME=value when strict=false (include-keys rejection)"
+legacy_fixture; IN_XTRACE=1; IN_INCLUDE=$'API_KEY=synthetic-pasted-secret'; run
+expect_failed; expect_no_calls; expect_no_outputs; expect_no_leak
+end
+begin "tracing stays off for a pasted NAME=value when strict is invalid"
+legacy_fixture; IN_XTRACE=1; IN_STRICT=yes; IN_INCLUDE=$'API_KEY=synthetic-pasted-secret'; run
+expect_failed; expect_no_calls; expect_no_outputs; expect_no_leak
+end
+begin "legacy mode keeps an inherited trace when include-keys is not in use"
+legacy_fixture; IN_XTRACE=1; run
+expect_rc 0; expect_has "+ echo "
+end
+
 # ---------- action wiring ----------
 
 begin "action.yml declares every input and passes it to scripts/sync-settings.sh"
@@ -436,6 +455,7 @@ for pair in swa-name:SWA_NAME resource-group:RESOURCE_GROUP source-environment:S
 done
 declared="$(awk '/^inputs:/{f=1;next} /^outputs:/{f=0} f && /^  [a-z][a-z-]*:$/' "$yml" | wc -l | tr -d ' ')"
 if [[ "$declared" != "9" ]]; then bad "$declared inputs declared; update this test and the env wiring together"; fi
+if ! grep -Fq "PS4: '+ '" "$yml"; then bad "action.yml must pin PS4 so a custom trace prefix cannot expand inputs"; fi
 if ! grep -Fq 'scripts/sync-settings.sh' "$yml"; then bad "action.yml does not run scripts/sync-settings.sh"; fi
 if ! awk '/^  strict:/{f=1} f&&/default:/{print;exit}' "$yml" | grep -Fq "'false'"; then bad "strict must default to 'false'"; fi
 if ! awk '/^  include-keys:/{f=1} f&&/default:/{print;exit}' "$yml" | grep -Fq "''"; then bad "include-keys must default to ''"; fi

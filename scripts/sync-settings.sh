@@ -9,11 +9,15 @@
 # set -u, and failures inside $(...) are propagated explicitly with || return / || rc=$?.
 set -euo pipefail
 
+# Tracing would print inputs, including a pasted NAME=value in include-keys, so it stays off while they are read and
+# for the whole of strict mode. Legacy mode gets an inherited trace back unless include-keys is in use.
+case $- in *x*) inherited_xtrace=true ;; *) inherited_xtrace=false ;; esac
+set +x
 STRICT="${STRICT:-false}"
-# Strict mode never lets a value reach the log, so tracing (for example an inherited SHELLOPTS=xtrace) is switched off
-# before any input is read.
-if [[ "$STRICT" == "true" ]]; then set +x; fi
 INCLUDE_KEYS="${INCLUDE_KEYS:-}"
+if [[ "$inherited_xtrace" == "true" ]] && [[ "$STRICT" == "false" ]] && [[ -z "${INCLUDE_KEYS//[[:space:],]/}" ]]; then
+  set -x
+fi
 
 write_outputs() {
   {
@@ -23,13 +27,29 @@ write_outputs() {
   } >> "$GITHUB_OUTPUT"
 }
 
-if [[ -z "$SWA_NAME" ]]; then echo "::error::swa-name is required"; exit 1; fi
-if [[ -z "$RESOURCE_GROUP" ]]; then echo "::error::resource-group is required"; exit 1; fi
+# strict_fail PHASE CODE MESSAGE [EXIT_STATUS]: the only way strict mode reports a failure (see "Strict promotion").
+strict_fail() {
+  local msg="::error::Strict promotion failed (phase=$1, code=$2" suffix="; nothing was written"
+  # After the write has started, the outcome is unknown, so never claim that nothing changed.
+  if [[ "$1" == "write" ]]; then suffix=""; fi
+  if [[ -n "${4:-}" ]]; then msg+=", exit-status=$4"; fi
+  echo "$msg): $3$suffix"
+  exit 1
+}
+
+# fail_input CODE MESSAGE: strict mode reports phase and code; legacy mode keeps its plain error line.
+fail_input() {
+  if [[ "$STRICT" == "true" ]]; then strict_fail input "$1" "$2"; fi
+  echo "::error::$2"; exit 1
+}
+
+if [[ -z "$SWA_NAME" ]]; then fail_input SWA_NAME_REQUIRED "swa-name is required"; fi
+if [[ -z "$RESOURCE_GROUP" ]]; then fail_input RESOURCE_GROUP_REQUIRED "resource-group is required"; fi
 if [[ "$DIRECTION" != "one-way" ]] && [[ "$DIRECTION" != "two-way" ]]; then
-  echo "::error::direction must be 'one-way' or 'two-way'"; exit 1
+  fail_input DIRECTION_INVALID "direction must be 'one-way' or 'two-way'"
 fi
 if [[ "$OVERWRITE" != "true" ]] && [[ "$OVERWRITE" != "false" ]]; then
-  echo "::error::overwrite must be 'true' or 'false'"; exit 1
+  fail_input OVERWRITE_INVALID "overwrite must be 'true' or 'false'"
 fi
 if [[ "$STRICT" != "true" ]] && [[ "$STRICT" != "false" ]]; then
   echo "::error::strict must be 'true' or 'false'"; exit 1
@@ -102,15 +122,6 @@ STRICT_PLAN_JQ='
   | . as $plan
   | ("missing", "keyvault", "empty", "unwritable", "casevariant", "present", "add") as $c
   | $plan[$c][] | [$c, .] | @tsv'
-
-strict_fail() {
-  local msg="::error::Strict promotion failed (phase=$1, code=$2" suffix="; nothing was written"
-  # After the write has started, the outcome is unknown, so never claim that nothing changed.
-  if [[ "$1" == "write" ]]; then suffix=""; fi
-  if [[ -n "${4:-}" ]]; then msg+=", exit-status=$4"; fi
-  echo "$msg): $3$suffix"
-  exit 1
-}
 
 strict_az() { az "$@" 2>/dev/null; }
 strict_jq() { jq "$@" 2>/dev/null; }

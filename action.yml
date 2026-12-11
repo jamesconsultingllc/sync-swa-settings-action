@@ -35,7 +35,7 @@ inputs:
     required: false
     default: ''
   strict:
-    description: 'Set to "true" for fail-closed, add-only promotion of the include-keys allowlist from source to target. Requires direction "one-way", overwrite "false", explicit source and target environments (exact names, no fuzzy matching) and a non-empty include-keys. Any problem fails the step before anything is written.'
+    description: 'Set to "true" for fail-closed, add-only promotion of the include-keys allowlist from source to target. Requires direction "one-way", overwrite "false", explicit source and target environments (exact names, never production as the source, no fuzzy matching) and a non-empty include-keys. Any problem found before the write fails the step with nothing written. A failed or timed-out write has an unknown outcome (the Azure CLI may have applied it, wholly or partly): inspect the target before running again.'
     required: false
     default: 'false'
 
@@ -67,5 +67,8 @@ runs:
         EXCLUDE_KEYS: ${{ inputs.exclude-keys }}
         INCLUDE_KEYS: ${{ inputs.include-keys }}
         STRICT: ${{ inputs.strict }}
+        # A fixed trace prefix: a workflow-level PS4 that expands INCLUDE_KEYS would print it before the script can
+        # switch tracing off.
+        PS4: '+ '
         MIN_TRUNCATED: '16'
       run: bash "$GITHUB_ACTION_PATH/scripts/sync-settings.sh"

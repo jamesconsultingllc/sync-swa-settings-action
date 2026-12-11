@@ -1,8 +1,15 @@
 #!/usr/bin/env bash
 # jq wrapper for failure-injection tests (tests/run-tests.sh puts it first on PATH only for those cases).
-# It delegates to the real jq, except that it fails, printing synthetic output on both streams, whenever the
-# arguments contain $MOCK_JQ_FAIL_ON (which identifies a jq program by a fragment of its text).
-if [[ -n "${MOCK_JQ_FAIL_ON:-}" ]] && [[ "$*" == *"$MOCK_JQ_FAIL_ON"* ]]; then
+# It delegates to the real jq, except that it fails, printing synthetic output on both streams, when the arguments
+# contain $MOCK_JQ_FAIL_ON (which identifies a jq program by a fragment of its text), or equal it exactly when it
+# starts with "=".
+fail=false
+if [[ "${MOCK_JQ_FAIL_ON:-}" == =* ]]; then
+  if [[ "$*" == "${MOCK_JQ_FAIL_ON#=}" ]]; then fail=true; fi
+elif [[ -n "${MOCK_JQ_FAIL_ON:-}" ]] && [[ "$*" == *"$MOCK_JQ_FAIL_ON"* ]]; then
+  fail=true
+fi
+if [[ "$fail" == "true" ]]; then
   echo "synthetic-jq-stdout"
   echo "synthetic-jq-stderr" >&2
   exit 5
