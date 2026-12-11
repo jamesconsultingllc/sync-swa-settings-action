@@ -2,10 +2,12 @@
 # Offline stand-in for the Azure CLI, used only by tests/run-tests.sh. It never contacts Azure.
 #
 # State lives in $MOCK_AZ_STATE:
-#   environments            output of "environment list" (one name per line)
+#   environments            output of "environment list" (one name per line); served as tsv, or as the JSON array
+#                           [{"name": ...}] unless environments.json exists, whose raw content is served instead
 #   settings/<env>.json     raw output of "appsettings list" for <env>; "production" is the production slot
-#   fail/<operation>        makes <operation> exit with the code in the file, printing a synthetic sentinel on
-#                           stdout and stderr (operations: list-env, list-settings.<env>, set)
+#   fail/<operation>        makes <operation> exit with the code in its first line, printing a synthetic sentinel on
+#                           stdout and stderr (operations: list-env, list-settings.<env>, set). For "set", a second
+#                           line "apply" applies the change first, like a write that succeeded but was reported failed
 #   calls.log               what was called; values are never logged, only setting names
 # "appsettings set" merges the KEY=VALUE pairs into the settings file like the real CLI, and prints the merged
 # settings (the real CLI echoes all of them) so tests can prove nothing relays that output.
@@ -45,10 +47,15 @@ fail_if_requested() {
 
 case "$group $verb" in
   "environment list")
-    [[ "$query" == "[].name" && "$output" == "tsv" ]] || unexpected "environment list options"
     log "LIST_ENV"
     fail_if_requested list-env
-    cat "$state/environments"
+    if [[ "$query" == "[].name" && "$output" == "tsv" ]]; then
+      cat "$state/environments"
+    elif [[ "$query" == "[]" && "$output" == "json" ]]; then
+      if [[ -f "$state/environments.json" ]]; then cat "$state/environments.json"; else jq -Rn '[inputs | {name: .}]' < "$state/environments"; fi
+    else
+      unexpected "environment list options"
+    fi
     ;;
   "appsettings list")
     [[ "$query" == "properties" && "$output" == "json" ]] || unexpected "appsettings list options"
@@ -65,7 +72,8 @@ case "$group $verb" in
       keys="${keys:+$keys,}${pair%%=*}"
     done
     log "SET $env_name $keys"
-    fail_if_requested set
+    # A second line "apply" in fail/set simulates a write that is applied and then reported as failed.
+    if [[ "$(sed -n 2p "$state/fail/set" 2>/dev/null)" != "apply" ]]; then fail_if_requested set; fi
     file="$state/settings/$env_name.json"
     [[ -f "$file" ]] || unexpected "write to unknown environment"
     merged="$(cat "$file")"
@@ -73,6 +81,7 @@ case "$group $verb" in
       merged="$(jq -c --arg k "${pair%%=*}" --arg v "${pair#*=}" '.[$k] = $v' <<<"$merged")"
     done
     printf '%s\n' "$merged" > "$file"
+    fail_if_requested set
     printf '%s\n' "$merged"
     ;;
   *) unexpected "$group $verb" ;;

@@ -325,7 +325,7 @@ jobs:
 | Approved keys must be promotable | Every approved key must exist in the source, whether or not the target already has it. A source value that is empty or whitespace-only, and would be added, stops the promotion; so does one containing a NUL character, which cannot be written faithfully. A source value that is (or contains) a Key Vault reference (`@Microsoft.KeyVault(`, any case) stops it |
 | Exclusions win | `exclude-keys` and the `DEVELOPMENT_` prefix rule (when the target is `production`) still apply: an approved key they match is an **error**, never a silent skip and never copied |
 | Exact environments | Source and target must be set explicitly (`production` for the production slot) and are matched by exact name: no sanitizing, no prefix or truncation matching, no empty-means-production. A missing, ambiguous or identical source/target fails the step; a missing target is **not** a warning with exit code 0 |
-| Well-formed data | Settings returned by the Azure CLI must be a single flat JSON object whose values are strings (or null). Anything else, such as a wrapped `{"properties": {...}}` or nested value, fails rather than risk an existing key looking absent |
+| Well-formed data | Settings returned by the Azure CLI must be a single flat JSON object whose values are strings (or null). Anything else, such as a wrapped `{"properties": {...}}` or nested value, fails rather than risk an existing key looking absent. The environment list must likewise be an array in which every record has a string `name`; a record that cannot be interpreted fails the step instead of being skipped |
 | Validate first | Every approved key is validated before the single write. If any check fails, nothing is written and no step outputs are set. This guarantee covers failures *before* the write only; see "A failed or timed-out write" below |
 | No values in logs | Setting values are never printed, including in Azure CLI and `jq` errors, whose output is discarded, and shell tracing is switched off. Nothing the CLI returns is echoed, so a missing environment is reported without listing the ones that exist. Failures report only a phase, a stable error code and the CLI's exit status |
 
@@ -334,6 +334,14 @@ All inputs (`include-keys` entries, `direction`, `overwrite`, environment names,
 position only, because it may be a pasted `NAME=value`. `include-keys` entries may be separated by commas or newlines;
 surrounding whitespace and blank entries are ignored, and duplicates are collapsed. `include-keys` with
 `strict: 'false'` is rejected rather than ignored, so an allowlist can never be silently inactive.
+
+`include-keys` is an ordinary, unmasked action input, so GitHub Actions prints it in the step log like any other
+`with:` value. List setting **names only**; never paste a `NAME=value` pair (such an entry is rejected, but a value
+written into a workflow file is already exposed by the file itself and the runner's input log).
+
+Strict mode decodes values with `base64 -d`, as the legacy path does (GNU coreutils and the GitHub-hosted Ubuntu and
+macOS runners, which CI covers). On a `base64` that does not decode with `-d` it stops with `BASE64_UNSUPPORTED`
+before any Azure CLI call, rather than risk writing a re-encoded value.
 
 ### A failed or timed-out write has an unknown outcome
 
@@ -349,7 +357,8 @@ written`; the `write` phase never does.
 Failures look like `::error::Strict promotion failed (phase=read-source, code=AZ_CLI_FAILED, exit-status=1): ...`.
 Codes include `SWA_NAME_REQUIRED`, `RESOURCE_GROUP_REQUIRED`, `INCLUDE_KEYS_EMPTY`, `INCLUDE_KEYS_INVALID`, `DIRECTION_INVALID`, `OVERWRITE_INVALID`,
 `ENVIRONMENT_EMPTY`, `ENVIRONMENT_INVALID`, `SOURCE_IS_PRODUCTION`, `ENVIRONMENT_SAME`, `ENVIRONMENT_NOT_FOUND`,
-`ENVIRONMENT_AMBIGUOUS`, `APPROVED_KEY_EXCLUDED`, `APPROVED_KEY_DEV_ONLY`, `AZ_CLI_FAILED`, `SETTINGS_MALFORMED`,
+`ENVIRONMENT_AMBIGUOUS`, `ENVIRONMENT_LIST_MALFORMED`, `BASE64_UNSUPPORTED`, `APPROVED_KEY_EXCLUDED`,
+`APPROVED_KEY_DEV_ONLY`, `AZ_CLI_FAILED`, `SETTINGS_MALFORMED`,
 `INCLUDE_KEYS_UNPARSEABLE`, `PLAN_FAILED` and `APPROVED_KEYS_REJECTED` (per-key reasons are listed above it, by name
 only).
 
@@ -379,7 +388,9 @@ references are refused). List non-secret names only, and keep setting secrets by
 
 `az staticwebapp appsettings set` reads the environment's current settings, merges the new ones and writes the whole
 set back. That is not atomic, and the action cannot make it so. A change made to the target by anything else
-(another workflow, the portal, the CLI) between the CLI's read and its write can be lost. The target read done by
+(another workflow, the portal, the CLI) between the CLI's read and its write can be lost, and a key that something
+else creates in the target after the plan was made can be overwritten by the planned value, so add-only holds for the
+state the plan saw, not for concurrent writers. The target read done by
 strict mode to plan the promotion is a check, not a lock.
 
 **Require an exclusive writer for the target's settings while a promotion runs**: route every workflow that writes

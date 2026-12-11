@@ -9,6 +9,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SCRIPT="$ROOT/scripts/sync-settings.sh"
 MOCK_BIN="$ROOT/tests/mock-bin"
 MOCK_JQ_BIN="$ROOT/tests/mock-jq"
+MOCK_BASE64_BIN="$ROOT/tests/mock-base64"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
@@ -28,7 +29,7 @@ begin() {
   mkdir -p "$CASE_DIR/state/settings" "$CASE_DIR/state/fail" "$CASE_DIR/azure-config"
   IN_STRICT=true; IN_SOURCE=develop; IN_TARGET=production; IN_DIRECTION=one-way; IN_OVERWRITE=false
   IN_EXCLUDE=""; IN_INCLUDE="APP_MODE, API_BASE_URL, FEATURE_FLAG, EXISTING_EMPTY"
-  IN_JQ_FAIL=""; IN_XTRACE=""; IN_SWA_NAME="swa-test"
+  IN_JQ_FAIL=""; IN_XTRACE=""; IN_SWA_NAME="swa-test"; IN_BASE64_BAD=""
 }
 
 bad() { CASE_FAILED=1; echo "    x $CASE_NAME: $*"; }
@@ -61,6 +62,7 @@ run() {
   local path="$MOCK_BIN:$PATH"
   if [[ "$IN_STRICT" != "absent" ]]; then opt=("STRICT=$IN_STRICT" "INCLUDE_KEYS=$IN_INCLUDE"); fi
   if [[ -n "$IN_JQ_FAIL" ]]; then opt+=("MOCK_JQ_FAIL_ON=$IN_JQ_FAIL"); path="$MOCK_JQ_BIN:$path"; fi
+  if [[ -n "$IN_BASE64_BAD" ]]; then path="$MOCK_BASE64_BIN:$path"; fi
   if [[ -n "$IN_XTRACE" ]]; then opt+=("SHELLOPTS=xtrace"); fi
   env PATH="$path" MOCK_AZ_STATE="$CASE_DIR/state" AZURE_CONFIG_DIR="$CASE_DIR/azure-config" \
     GITHUB_OUTPUT="$CASE_DIR/github_output" SWA_NAME="$IN_SWA_NAME" RESOURCE_GROUP=rg-test \
@@ -167,10 +169,19 @@ default_fixture; IN_TARGET=nosuchslot; run
 expect_rejected ENVIRONMENT_NOT_FOUND; expect_calls "LIST_ENV" "LIST_ENV"; expect_lacks "::warning::"
 end
 
-begin "strict accepts a CRLF environment list"
-default_fixture; printf 'develop\r\nfeaturelongprevi\r\n' > "$CASE_DIR/state/environments"; run
+begin "strict accepts an environment list printed with CRLF line endings in the JSON"
+default_fixture; printf '[{"name":"develop"},\r\n{"name":"featurelongprevi"}]\r\n' > "$CASE_DIR/state/environments.json"; run
 expect_rc 0
 end
+
+# An unparseable listing, or one with a record that has no usable name, must never be skipped over.
+for variant in 'not json synthetic-garbage' '' '{}' 'null' '"synthetic-string"' '[] []' '["develop"]' '[{"name":"develop"},{"id":"synthetic-nameless"}]' \
+  '[{"name":"develop"},{"name":null}]' '[{"name":"develop"},{"name":7}]' '[{"name":"develop"},null]' '{"value":[{"name":"develop"}]}'; do
+  begin "strict rejects a malformed environment list: ${variant:-<empty>}"
+  default_fixture; printf '%s\n' "$variant" > "$CASE_DIR/state/environments.json"; run
+  expect_rejected ENVIRONMENT_LIST_MALFORMED; expect_has "phase=resolve-source-environment"; expect_calls "LIST_ENV"
+  end
+done
 
 begin "strict rejects production as source even when the target is production too"
 default_fixture; IN_SOURCE=production; run
@@ -312,6 +323,19 @@ expect_has "may have been applied"; expect_has "inspect the target"; expect_lack
 expect_no_outputs; expect_no_leak; expect_unchanged
 expect_calls "LIST_ENV" "READ develop" "READ production" "SET production API_BASE_URL,APP_MODE"
 end
+begin "strict reports a write that was applied and then failed as an unknown outcome, never as unchanged"
+default_fixture; printf '%s\n%s\n' 9 apply > "$CASE_DIR/state/fail/set"; run
+expect_failed; expect_has "code=AZ_CLI_FAILED"; expect_has "phase=write"; expect_has "exit-status=9"
+expect_has "may have been applied"; expect_has "inspect the target"; expect_lacks "nothing was written"; expect_lacks "retry"
+expect_no_outputs; expect_no_leak
+expect_settings production '{"FEATURE_FLAG":"synthetic-prod-flag","EXISTING_EMPTY":"","SECRET_TOKEN":"synthetic-prod-secret","API_BASE_URL":"synthetic-dev-url","APP_MODE":"synthetic-dev-mode"}'
+expect_calls "LIST_ENV" "READ develop" "READ production" "SET production API_BASE_URL,APP_MODE"
+end
+
+begin "strict stops before any Azure call when base64 -d does not decode on the runner"
+default_fixture; IN_BASE64_BAD=1; run
+expect_rejected_before_azure BASE64_UNSUPPORTED
+end
 
 # Every jq program of the strict path must propagate failure (inside $(...), pipelines and here-strings alike);
 # each fragment below identifies one program, and the mock jq fails it while printing synthetic output.
@@ -330,6 +354,7 @@ jq_failure '(keys)' SETTINGS_MALFORMED
 jq_failure 'casevariant' PLAN_FAILED
 jq_failure '. + [$k]' PLAN_FAILED
 jq_failure '@base64' PLAN_FAILED
+jq_failure 'select(.name == $n)' ENVIRONMENT_LIST_MALFORMED
 jq_failure '=-r .[]' INCLUDE_KEYS_UNPARSEABLE
 jq_failure '=length' INCLUDE_KEYS_UNPARSEABLE
 

@@ -157,23 +157,37 @@ strict_check_environment_input() {
   fi
 }
 
-# Exact-name lookup: exactly one environment must carry the requested name ("production" needs no lookup).
+# Exact-name lookup: exactly one environment must carry the requested name ("production" needs no lookup). The whole
+# listing must be well formed (an array of objects with a string name), so a record that cannot be interpreted is never
+# skipped silently.
 strict_require_environment() {
-  local label="$1" requested="$2" names line count=0 rc=0
+  local label="$1" requested="$2" raw count rc=0
   if [[ "$requested" == "production" ]]; then return 0; fi
-  names=$(strict_az staticwebapp environment list --name "$SWA_NAME" --resource-group "$RESOURCE_GROUP" \
-    --query "[].name" -o tsv) || rc=$?
+  raw=$(strict_az staticwebapp environment list --name "$SWA_NAME" --resource-group "$RESOURCE_GROUP" \
+    --query "[]" -o json) || rc=$?
   if [[ $rc -ne 0 ]]; then strict_fail "resolve-$label" AZ_CLI_FAILED "could not list environments" "$rc"; fi
-  while IFS= read -r line; do
-    line="${line%$'\r'}"
-    if [[ "$line" == "$requested" ]]; then count=$((count + 1)); fi
-  done <<<"$names"
-  if [[ $count -eq 1 ]]; then return 0; fi
+  count=$(strict_jq -rs --arg n "$requested" \
+    'if length == 1 and (.[0] | type) == "array" and (.[0] | all(.[]; type == "object" and (.name | type) == "string"))
+     then [.[0][] | select(.name == $n)] | length else error("malformed") end' <<<"$raw") || rc=$?
+  if [[ $rc -ne 0 ]] || ! [[ "$count" =~ ^[0-9]+$ ]]; then
+    strict_fail "resolve-$label" ENVIRONMENT_LIST_MALFORMED "the Azure CLI returned the environment list in an unexpected format"
+  fi
+  if [[ "$count" -eq 1 ]]; then return 0; fi
   # No listing of what exists: CLI output is never echoed, not even filtered.
-  if [[ $count -eq 0 ]]; then
+  if [[ "$count" -eq 0 ]]; then
     strict_fail "resolve-$label" ENVIRONMENT_NOT_FOUND "no environment is named exactly '$requested'"
   fi
   strict_fail "resolve-$label" ENVIRONMENT_AMBIGUOUS "more than one environment is named exactly '$requested'"
+}
+
+# Values are decoded with base64 -d. A base64 where -d means something else (very old BSD/macOS: debug) would encode
+# the value again and write it successfully, so prove the decoder before the first Azure CLI call.
+strict_check_base64() {
+  local decoded rc=0
+  decoded=$(printf '%s' 'YWJj' | base64 -d 2>/dev/null && printf x) || rc=$?
+  if [[ $rc -ne 0 ]] || [[ "$decoded" != "abcx" ]]; then
+    strict_fail input BASE64_UNSUPPORTED "this runner's base64 does not decode with -d"
+  fi
 }
 
 # strict_fetch_settings ENV PHASE JQ_TRANSFORM [JQ_ARGS...] -> sets FETCHED to the transformed settings object.
@@ -222,6 +236,7 @@ strict_main() {
       strict_fail input APPROVED_KEY_DEV_ONLY "approved key '$key' is DEVELOPMENT_-prefixed and never goes to production"
     fi
   done <<<"$APPROVED_LINES"
+  strict_check_base64
 
   # --- 2. Environments, exact names only. ---
   strict_require_environment source-environment "$SOURCE_ENVIRONMENT"
