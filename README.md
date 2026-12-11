@@ -18,26 +18,40 @@ A GitHub Action to synchronize app settings between Azure Static Web App environ
 
 ## Prerequisites
 
-- Azure CLI must be logged in before using this action
-- Requires `az staticwebapp` permissions on the target SWA
+The examples sign in with `azure/login@v2` using OpenID Connect (OIDC). Three separate permissions are involved:
+
+1. **GitHub:** Give each job that calls `azure/login` `permissions: { id-token: write }` so it can request an OIDC token. This does not grant Azure access. Add `contents: read` if that job checks out or otherwise reads repository contents; the sync action itself does not need it.
+2. **Microsoft Entra ID:** Configure a federated identity credential on the app registration or user-assigned managed identity. Its issuer, audience and subject must match the job's GitHub token. Restrict trust to the intended repository and context: a branch, a pull request or a GitHub environment. See [Configuring OpenID Connect in Azure](https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-in-azure).
+3. **Azure RBAC:** At the Static Web App resource, grant that identity only the operations it needs: list environments, read source and target app settings, and write settings in the direction being synced. Deleting a preview, as in the GitFlow example, requires separate permission; a sync-only job does not need it.
 
 ## Quick Start
 
-```yaml
-- name: Azure Login
-  uses: azure/login@v2
-  with:
-    client-id: ${{ secrets.AZURE_CLIENT_ID }}
-    tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-    subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+Save this as `.github/workflows/sync-settings.yml`. Set the three GitHub Actions secrets shown below to your Azure IDs, and replace the app, resource group and environment names with yours.
 
-- name: Sync Settings
-  uses: jamesconsultingllc/sync-swa-settings-action@v1
-  with:
-    swa-name: my-static-web-app
-    resource-group: my-resource-group
-    source-environment: development
-    target-environment: featuremyfeature
+```yaml
+name: Sync SWA settings
+on: workflow_dispatch
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - name: Azure Login
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sync Settings
+        uses: jamesconsultingllc/sync-swa-settings-action@v1
+        with:
+          swa-name: my-static-web-app
+          resource-group: my-resource-group
+          source-environment: development
+          target-environment: featuremyfeature
 ```
 
 ## Inputs
@@ -63,6 +77,8 @@ A GitHub Action to synchronize app settings between Azure Static Web App environ
 | `target-to-source-count` | Number of settings synced target → source | `0` |
 
 ## Examples
+
+The step-only examples replace **Sync Settings** in the [Quick Start](#quick-start). Keep the Azure Login step before them in the same job, with `id-token: write` on that job.
 
 ### Copy Settings to Preview Environment
 
@@ -144,6 +160,9 @@ jobs:
   deploy:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
     steps:
       - uses: actions/checkout@v4
       
@@ -154,6 +173,7 @@ jobs:
       - name: Build and Deploy
         uses: Azure/static-web-apps-deploy@v1
         with:
+          action: upload
           azure_static_web_apps_api_token: ${{ secrets.AZURE_SWA_TOKEN }}
           deployment_environment: ${{ steps.resolve-env.outputs.target-slot }}
           app_location: "/"
@@ -181,6 +201,9 @@ jobs:
   cleanup:
     if: github.event_name == 'pull_request' && github.event.action == 'closed'
     runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
     steps:
       - uses: actions/checkout@v4
       
@@ -262,7 +285,7 @@ This behavior is automatic and cannot be disabled. Use the `DEVELOPMENT_` prefix
 ## Excluding Settings
 
 Use `exclude-keys` for settings that must differ per environment, such as a preview's own
-storage connection string:
+storage connection string. This step assumes Azure Login and the `resolve-env` step from the GitFlow job above:
 
 ```yaml
 - uses: jamesconsultingllc/sync-swa-settings-action@v1
@@ -286,10 +309,14 @@ Strict mode (`strict: 'true'`, available from v1.3.0) promotes a reviewed allowl
 from a source environment to a target environment (typically `develop` → `production`), failing instead of
 guessing when anything is off. The default (`strict: 'false'`) keeps the behaviour described above, unchanged.
 
+Use this `jobs:` block in a workflow with a trusted promotion trigger.
+
 ```yaml
 jobs:
   promote:
     runs-on: ubuntu-latest
+    permissions:
+      id-token: write
     # Recommended: make this the only workflow that writes production settings (see "Concurrency" below)
     concurrency:
       group: swa-production-settings
