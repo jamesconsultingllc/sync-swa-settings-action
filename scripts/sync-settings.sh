@@ -157,14 +157,13 @@ strict_check_environment_input() {
   fi
 }
 
-# Exact-name lookup: exactly one environment must carry the requested name ("production" needs no lookup). The whole
-# listing must be well formed (an array of objects with a string name), so a record that cannot be interpreted is never
-# skipped silently.
+# Exact-name lookup: exactly one environment must carry the requested name ("production" needs no lookup). The listing
+# is read unfiltered (a --query projection would drop null records and flatten nested lists) and must be well formed:
+# an array of objects with a string name, so a record that cannot be interpreted is never skipped silently.
 strict_require_environment() {
   local label="$1" requested="$2" raw count rc=0
   if [[ "$requested" == "production" ]]; then return 0; fi
-  raw=$(strict_az staticwebapp environment list --name "$SWA_NAME" --resource-group "$RESOURCE_GROUP" \
-    --query "[]" -o json) || rc=$?
+  raw=$(strict_az staticwebapp environment list --name "$SWA_NAME" --resource-group "$RESOURCE_GROUP" -o json) || rc=$?
   if [[ $rc -ne 0 ]]; then strict_fail "resolve-$label" AZ_CLI_FAILED "could not list environments" "$rc"; fi
   count=$(strict_jq -rs --arg n "$requested" \
     'if length == 1 and (.[0] | type) == "array" and (.[0] | all(.[]; type == "object" and (.name | type) == "string"))

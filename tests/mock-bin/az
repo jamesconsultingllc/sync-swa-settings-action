@@ -51,7 +51,7 @@ case "$group $verb" in
     fail_if_requested list-env
     if [[ "$query" == "[].name" && "$output" == "tsv" ]]; then
       cat "$state/environments"
-    elif [[ "$query" == "[]" && "$output" == "json" ]]; then
+    elif [[ -z "$query" && "$output" == "json" ]]; then
       if [[ -f "$state/environments.json" ]]; then cat "$state/environments.json"; else jq -Rn '[inputs | {name: .}]' < "$state/environments"; fi
     else
       unexpected "environment list options"

@@ -176,7 +176,8 @@ end
 
 # An unparseable listing, or one with a record that has no usable name, must never be skipped over.
 for variant in 'not json synthetic-garbage' '' '{}' 'null' '"synthetic-string"' '[] []' '["develop"]' '[{"name":"develop"},{"id":"synthetic-nameless"}]' \
-  '[{"name":"develop"},{"name":null}]' '[{"name":"develop"},{"name":7}]' '[{"name":"develop"},null]' '{"value":[{"name":"develop"}]}'; do
+  '[{"name":"develop"},{"name":null}]' '[{"name":"develop"},{"name":7}]' '[{"name":"develop"},null]' '[{"name":"develop"},[{"name":"nested"}]]' \
+  '{"value":[{"name":"develop"}]}'; do
   begin "strict rejects a malformed environment list: ${variant:-<empty>}"
   default_fixture; printf '%s\n' "$variant" > "$CASE_DIR/state/environments.json"; run
   expect_rejected ENVIRONMENT_LIST_MALFORMED; expect_has "phase=resolve-source-environment"; expect_calls "LIST_ENV"
