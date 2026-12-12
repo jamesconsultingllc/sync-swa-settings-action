@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Stand-in for a base64 whose -d does not decode (very old BSD/macOS, where -d means "debug"): the input is
+# encoded again instead. Used only by tests/run-tests.sh.
+set -euo pipefail
+cat >/dev/null
+printf '%s' 'c3ludGhldGljLXJlZW5jb2RlZA=='

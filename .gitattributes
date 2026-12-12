@@ -1,0 +1,4 @@
+*.sh text eol=lf
+tests/mock-bin/* text eol=lf
+tests/mock-jq/* text eol=lf
+tests/mock-base64/* text eol=lf

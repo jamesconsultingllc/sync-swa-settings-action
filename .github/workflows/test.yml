@@ -1,0 +1,31 @@
+name: Tests
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    # macOS ships Bash 3.2, which the action supports, so it is exercised as well as Linux.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run offline tests (mock Azure CLI, no Azure access)
+        run: bash tests/run-tests.sh
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Syntax check and shellcheck
+        run: |
+          for f in scripts/sync-settings.sh tests/run-tests.sh tests/mock-bin/az tests/mock-jq/jq tests/mock-base64/base64; do bash -n "$f"; done
+          shellcheck --severity=warning scripts/sync-settings.sh tests/run-tests.sh tests/mock-bin/az tests/mock-jq/jq tests/mock-base64/base64

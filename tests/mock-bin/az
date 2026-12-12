@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# Offline stand-in for the Azure CLI, used only by tests/run-tests.sh. It never contacts Azure.
+#
+# State lives in $MOCK_AZ_STATE:
+#   environments            output of "environment list" (one name per line); served as tsv, or as the JSON array
+#                           [{"name": ...}] unless environments.json exists, whose raw content is served instead
+#   settings/<env>.json     raw output of "appsettings list" for <env>; "production" is the production slot
+#   fail/<operation>        makes <operation> exit with the code in its first line, printing a synthetic sentinel on
+#                           stdout and stderr (operations: list-env, list-settings.<env>, set). For "set", a second
+#                           line "apply" applies the change first, like a write that succeeded but was reported failed
+#   calls.log               what was called; values are never logged, only setting names
+# "appsettings set" merges the KEY=VALUE pairs into the settings file like the real CLI, and prints the merged
+# settings (the real CLI echoes all of them) so tests can prove nothing relays that output.
+set -euo pipefail
+
+state="${MOCK_AZ_STATE:?MOCK_AZ_STATE must point at the mock state directory}"
+log() { printf '%s\n' "$*" >> "$state/calls.log"; }
+unexpected() { log "UNEXPECTED $*"; exit 99; }
+
+if [[ "${1:-}" != "staticwebapp" ]] || [[ $# -lt 3 ]]; then unexpected "${1:-}"; fi
+group="$2"; verb="$3"; shift 3
+
+name=""; resource_group=""; env_name="production"; query=""; output=""
+setting_pairs=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --name) name="$2"; shift 2 ;;
+    --resource-group) resource_group="$2"; shift 2 ;;
+    --environment-name) env_name="$2"; shift 2 ;;
+    --query) query="$2"; shift 2 ;;
+    -o) output="$2"; shift 2 ;;
+    --setting-names)
+      shift
+      while [[ $# -gt 0 ]] && [[ "$1" != --* ]]; do setting_pairs+=("$1"); shift; done ;;
+    *) unexpected "argument" ;;
+  esac
+done
+if [[ "$name" != "swa-test" ]] || [[ "$resource_group" != "rg-test" ]]; then unexpected "target"; fi
+
+fail_if_requested() {
+  if [[ -f "$state/fail/$1" ]]; then
+    echo "synthetic-az-stdout"
+    echo "synthetic-az-stderr" >&2
+    exit "$(head -n 1 "$state/fail/$1")"
+  fi
+}
+
+case "$group $verb" in
+  "environment list")
+    log "LIST_ENV"
+    fail_if_requested list-env
+    if [[ "$query" == "[].name" && "$output" == "tsv" ]]; then
+      cat "$state/environments"
+    elif [[ -z "$query" && "$output" == "json" ]]; then
+      if [[ -f "$state/environments.json" ]]; then cat "$state/environments.json"; else jq -Rn '[inputs | {name: .}]' < "$state/environments"; fi
+    else
+      unexpected "environment list options"
+    fi
+    ;;
+  "appsettings list")
+    [[ "$query" == "properties" && "$output" == "json" ]] || unexpected "appsettings list options"
+    log "READ $env_name"
+    fail_if_requested "list-settings.$env_name"
+    [[ -f "$state/settings/$env_name.json" ]] || unexpected "read of unknown environment"
+    cat "$state/settings/$env_name.json"
+    ;;
+  "appsettings set")
+    [[ ${#setting_pairs[@]} -gt 0 ]] || unexpected "set without settings"
+    keys=""
+    for pair in "${setting_pairs[@]}"; do
+      [[ "$pair" == *=* ]] || unexpected "set pair"
+      keys="${keys:+$keys,}${pair%%=*}"
+    done
+    log "SET $env_name $keys"
+    # A second line "apply" in fail/set simulates a write that is applied and then reported as failed.
+    if [[ "$(sed -n 2p "$state/fail/set" 2>/dev/null)" != "apply" ]]; then fail_if_requested set; fi
+    file="$state/settings/$env_name.json"
+    [[ -f "$file" ]] || unexpected "write to unknown environment"
+    merged="$(cat "$file")"
+    for pair in "${setting_pairs[@]}"; do
+      merged="$(jq -c --arg k "${pair%%=*}" --arg v "${pair#*=}" '.[$k] = $v' <<<"$merged")"
+    done
+    printf '%s\n' "$merged" > "$file"
+    fail_if_requested set
+    printf '%s\n' "$merged"
+    ;;
+  *) unexpected "$group $verb" ;;
+esac

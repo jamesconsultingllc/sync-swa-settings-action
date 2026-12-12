@@ -1,5 +1,5 @@
 name: 'Sync Azure SWA Environment Settings'
-description: 'Sync app settings between Azure Static Web App environments. One-way or two-way sync.'
+description: 'Sync app settings between Azure Static Web App environments. One-way or two-way sync, or strict add-only promotion of an explicit allowlist.'
 author: 'James Consulting LLC'
 branding:
   icon: 'refresh-cw'
@@ -30,6 +30,14 @@ inputs:
     description: 'Comma- or newline-separated setting names or glob patterns (e.g. "GALLERY_*") that are never synced in either direction.'
     required: false
     default: ''
+  include-keys:
+    description: 'Strict mode only. Comma- or newline-separated exact names of the non-secret settings approved for promotion (no globs, "=" or internal whitespace). Required and non-empty when strict is "true"; rejected when strict is "false".'
+    required: false
+    default: ''
+  strict:
+    description: 'Set to "true" for fail-closed, add-only promotion of the include-keys allowlist from source to target. Requires direction "one-way", overwrite "false", explicit source and target environments (exact names, never production as the source, "default" rejected because Azure uses it as the name of production, no fuzzy matching) and a non-empty include-keys. Any problem found before the write fails the step with nothing written. A failed or timed-out write has an unknown outcome (the Azure CLI may have applied it, wholly or partly): inspect the target before running again.'
+    required: false
+    default: 'false'
 
 outputs:
   settings-synced:
@@ -57,194 +65,10 @@ runs:
         DIRECTION: ${{ inputs.direction }}
         OVERWRITE: ${{ inputs.overwrite }}
         EXCLUDE_KEYS: ${{ inputs.exclude-keys }}
+        INCLUDE_KEYS: ${{ inputs.include-keys }}
+        STRICT: ${{ inputs.strict }}
+        # A fixed trace prefix: a workflow-level PS4 that expands INCLUDE_KEYS would print it before the script can
+        # switch tracing off.
+        PS4: '+ '
         MIN_TRUNCATED: '16'
-      run: |
-        # Works with Bash 3.2+ (macOS's default): no inherit_errexit or mapfile, empty arrays are guarded for
-        # set -u, and failures inside $(...) are propagated explicitly with || return.
-        set -euo pipefail
-
-        write_outputs() {
-          {
-            echo "synced=$1"
-            echo "source_to_target=$2"
-            echo "target_to_source=$3"
-          } >> "$GITHUB_OUTPUT"
-        }
-
-        if [[ -z "$SWA_NAME" ]]; then echo "::error::swa-name is required"; exit 1; fi
-        if [[ -z "$RESOURCE_GROUP" ]]; then echo "::error::resource-group is required"; exit 1; fi
-        if [[ "$DIRECTION" != "one-way" ]] && [[ "$DIRECTION" != "two-way" ]]; then
-          echo "::error::direction must be 'one-way' or 'two-way'"; exit 1
-        fi
-        if [[ "$OVERWRITE" != "true" ]] && [[ "$OVERWRITE" != "false" ]]; then
-          echo "::error::overwrite must be 'true' or 'false'"; exit 1
-        fi
-
-        exclude_patterns=()
-        while IFS= read -r pattern; do
-          pattern="${pattern#"${pattern%%[![:space:]]*}"}"
-          pattern="${pattern%"${pattern##*[![:space:]]}"}"
-          if [[ -n "$pattern" ]]; then exclude_patterns+=("$pattern"); fi
-        done < <(tr ',' '\n' <<<"$EXCLUDE_KEYS")
-
-        is_excluded() {
-          local key="$1" pattern
-          for pattern in ${exclude_patterns[@]+"${exclude_patterns[@]}"}; do
-            # shellcheck disable=SC2053 # the unquoted right-hand side enables glob matching
-            if [[ "$key" == $pattern ]]; then return 0; fi
-          done
-          return 1
-        }
-
-        # Prints the SWA environment name for a requested environment: an exact name, the sanitized branch name,
-        # or (only when exactly one environment qualifies) a longer name starting with it, or a name truncated
-        # from it to at least MIN_TRUNCATED characters (SWA limits preview names; 16 is the usual length).
-        # Returns 1 if none exists and 3 if more than one environment qualifies.
-        resolve_env() {
-          local requested="$1" names sanitized matches count
-          if [[ -z "$requested" ]] || [[ "$requested" == "production" ]]; then
-            echo "production"
-            return 0
-          fi
-          names=$(az staticwebapp environment list --name "$SWA_NAME" --resource-group "$RESOURCE_GROUP" --query "[].name" -o tsv) || return 2
-          if grep -qxF -- "$requested" <<<"$names"; then echo "$requested"; return 0; fi
-          sanitized=$(sed 's/[^a-zA-Z0-9]//g' <<<"$requested" | tr '[:upper:]' '[:lower:]')
-          if [[ -z "$sanitized" ]]; then return 1; fi
-          if grep -qxF -- "$sanitized" <<<"$names"; then echo "$sanitized"; return 0; fi
-          # Fall back to prefix matches in either direction, but only when exactly one environment qualifies.
-          matches=$(awk -v p="$sanitized" -v min="$MIN_TRUNCATED" \
-            'NF && (index($0, p) == 1 || (length($0) >= min && index(p, $0) == 1))' <<<"$names")
-          count=$(grep -c . <<<"$matches" || true)
-          if [[ "$count" -eq 1 ]]; then echo "$matches"; return 0; fi
-          if [[ "$count" -gt 1 ]]; then
-            echo "::error::'$requested' matches more than one environment: $(tr '\n' ' ' <<<"$matches")" >&2
-            return 3
-          fi
-          return 1
-        }
-
-        list_environments() {
-          az staticwebapp environment list --name "$SWA_NAME" --resource-group "$RESOURCE_GROUP" --query "[].name" -o tsv || true
-        }
-
-        set +e
-        target_env=$(resolve_env "$TARGET_ENVIRONMENT"); target_rc=$?
-        set -e
-        if [[ $target_rc -eq 1 ]]; then
-          echo "::warning::Could not find target environment matching: $TARGET_ENVIRONMENT"
-          echo "Available environments:"
-          list_environments
-          write_outputs false 0 0
-          exit 0
-        elif [[ $target_rc -ne 0 ]]; then
-          echo "::error::Could not look up the target environment '$TARGET_ENVIRONMENT'"
-          exit 1
-        fi
-
-        set +e
-        source_env=$(resolve_env "$SOURCE_ENVIRONMENT"); source_rc=$?
-        set -e
-        if [[ $source_rc -ne 0 ]]; then
-          echo "::error::Could not find source environment matching: $SOURCE_ENVIRONMENT"
-          echo "Available environments:"
-          list_environments
-          exit 1
-        fi
-
-        if [[ "$source_env" == "$target_env" ]]; then
-          echo "::error::Source and target resolve to the same environment ($source_env)"
-          exit 1
-        fi
-
-        echo "Syncing settings: $source_env → $target_env (direction=$DIRECTION, overwrite=$OVERWRITE)"
-        if [[ ${#exclude_patterns[@]} -gt 0 ]]; then echo "Excluded keys: ${exclude_patterns[*]}"; fi
-
-        get_settings() {
-          local -a extra=()
-          if [[ "$1" != "production" ]]; then extra=(--environment-name "$1"); fi
-          az staticwebapp appsettings list --name "$SWA_NAME" --resource-group "$RESOURCE_GROUP" ${extra[@]+"${extra[@]}"} \
-            --query "properties" -o json | jq -c '. // {}'
-        }
-
-        set_settings() {
-          local env_name="$1"; shift
-          local -a extra=()
-          if [[ "$env_name" != "production" ]]; then extra=(--environment-name "$env_name"); fi
-          az staticwebapp appsettings set --name "$SWA_NAME" --resource-group "$RESOURCE_GROUP" ${extra[@]+"${extra[@]}"} \
-            --setting-names "$@" > /dev/null
-        }
-
-        # sync_direction FROM_SETTINGS TO_ENV TO_SETTINGS -> prints the number of settings written
-        sync_direction() {
-          local from_settings="$1" to_env="$2" to_settings="$3"
-          local encoded key value existing has_key
-          local -a pairs=()
-          while IFS= read -r encoded; do
-            [[ -z "$encoded" ]] && continue
-            key=$(base64 -d <<<"$encoded" | jq -r '.key') || return 1
-            value=$(base64 -d <<<"$encoded" | jq -r '.value // empty') || return 1
-            [[ -z "$value" ]] && continue
-
-            if is_excluded "$key"; then
-              echo "  SKIP (excluded): $key" >&2
-              continue
-            fi
-            if [[ "$to_env" == "production" ]] && [[ "$key" == DEVELOPMENT_* ]]; then
-              echo "  SKIP (dev-only): $key" >&2
-              continue
-            fi
-            # Key Vault references resolve only in the production environment.
-            if [[ "$to_env" != "production" ]] && [[ "$value" == @Microsoft.KeyVault\(* ]]; then
-              echo "  SKIP (Key Vault reference, production only): $key" >&2
-              continue
-            fi
-
-            has_key=$(jq --arg k "$key" 'has($k)' <<<"$to_settings") || return 1
-            existing=$(jq -r --arg k "$key" '.[$k] // empty' <<<"$to_settings") || return 1
-            if [[ "$has_key" != "true" ]] || [[ -z "$existing" ]]; then
-              echo "  ADD: $key" >&2
-              pairs+=("$key=$value")
-            elif [[ "$OVERWRITE" == "true" ]] && [[ "$existing" != "$value" ]]; then
-              echo "  UPDATE: $key" >&2
-              pairs+=("$key=$value")
-            fi
-          done < <(jq -r 'to_entries[] | @base64' <<<"$from_settings")
-
-          if [[ ${#pairs[@]} -gt 0 ]]; then
-            set_settings "$to_env" "${pairs[@]}" || return 1
-          fi
-          echo "${#pairs[@]}"
-        }
-
-        echo "Fetching settings from $source_env..."
-        source_settings=$(get_settings "$source_env")
-        echo "Fetching settings from $target_env..."
-        target_settings=$(get_settings "$target_env")
-        echo "Source ($source_env): $(jq -r 'keys | length' <<<"$source_settings") settings"
-        echo "Target ($target_env): $(jq -r 'keys | length' <<<"$target_settings") settings"
-
-        echo ""
-        echo "=== Syncing $source_env → $target_env ==="
-        source_to_target=$(sync_direction "$source_settings" "$target_env" "$target_settings")
-        echo "Synced $source_to_target settings to $target_env"
-
-        target_to_source=0
-        if [[ "$DIRECTION" == "two-way" ]]; then
-          echo ""
-          echo "=== Syncing $target_env → $source_env ==="
-          target_to_source=$(sync_direction "$target_settings" "$source_env" "$source_settings")
-          echo "Synced $target_to_source settings to $source_env"
-        fi
-
-        total=$((source_to_target + target_to_source))
-        if [[ $total -gt 0 ]]; then
-          write_outputs true "$source_to_target" "$target_to_source"
-        else
-          write_outputs false "$source_to_target" "$target_to_source"
-        fi
-
-        echo ""
-        echo "=== Summary ==="
-        echo "Source → Target: $source_to_target"
-        echo "Target → Source: $target_to_source"
-        echo "Total synced: $total"
+      run: bash "$GITHUB_ACTION_PATH/scripts/sync-settings.sh"
